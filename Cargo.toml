@@ -16,12 +16,13 @@ doctest = false
 bench = false
 
 [features]
-default = ["agents"]
+default = ["full"]
 agents = ["dep:blake3", "dep:nanocode", "dep:nanocode-code-mode", "dep:nanocode-http", "dep:nanocode-sync"]
+full = ["agents"]
 heap-count = ["agents"]
 
 [dependencies]
-nanocode = { path = "../nanocodex/crates/nanocode", optional = true }
+nanocode = { path = "../nanocodex/crates/nanocode", optional = true, default-features = false, features = ["local-cells"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 nanocode-board = { path = "../nanocodex/crates/runtime/board" }

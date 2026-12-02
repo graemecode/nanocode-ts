@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use nanocode::{
     CodeModeExecutors,
     session_host::{InboxHost, LoggedEvent},
@@ -10,6 +12,16 @@ use super::{
     bridge::{call_with, monotonic_ms},
     remote,
 };
+
+thread_local! {
+    static LIVE: Cell<bool> = const { Cell::new(true) };
+    static PUBLISHED: Cell<bool> = const { Cell::new(true) };
+}
+
+pub fn configure(live: bool, published: bool) {
+    LIVE.set(live);
+    PUBLISHED.set(published);
+}
 
 pub struct WorkerInbox {
     runtime_id: String,
@@ -42,7 +54,7 @@ struct Published<'a> {
 }
 
 pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
-    if events.is_empty() {
+    if events.is_empty() || !PUBLISHED.get() {
         return Ok(());
     }
     call_with(&Published {
@@ -67,16 +79,16 @@ impl InboxHost for WorkerInbox {
     }
 
     fn live_deltas(&self) -> bool {
-        self.live_deltas
+        self.live_deltas && LIVE.get()
     }
 
     fn live_progress(&self) -> bool {
-        true
+        LIVE.get()
     }
 
     fn publish_live(&self, events: Vec<LoggedEvent>) -> HostFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            if events.is_empty() {
+            if events.is_empty() || !LIVE.get() {
                 return Ok(());
             }
             call_with(&Live {

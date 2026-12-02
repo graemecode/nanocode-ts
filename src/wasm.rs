@@ -1,10 +1,13 @@
+#[cfg(feature = "full")]
 mod board;
 mod branch;
 mod bridge;
+#[cfg(feature = "full")]
 mod cells;
 mod children;
 mod events;
 mod gates;
+#[cfg(feature = "full")]
 mod hand;
 #[cfg(feature = "heap-count")]
 mod heap;
@@ -29,18 +32,15 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "full")]
 use nanocode::antigravity::GoogleBuilder;
 use nanocode::{
     AgentId, ClaudeClient, ClaudeHarness, ClaudeModel, CodeModeExecutors, CodeModeHost,
-    CodexHarness, HarnessFamily, Model, ModelInfo, ModelSelection, ModelTransport, Nanocode,
-    NanocodeError, OpenAi, PromptRejection, ServiceTier, SubagentControl, Thinking, Tools,
-    agent::{ExecutionEnvironment, input::UserInput},
+    HarnessFamily, ModelInfo, ModelSelection, ModelTransport, Nanocode, NanocodeError,
+    PromptRejection, ServiceTier, SubagentControl, Thinking, Tools,
+    agent::input::UserInput,
     backend::Prompt,
     claude::ClaudeEnvironment,
-    codex::{
-        CONTEXT_WINDOW_TOKENS, OpenAiAuth, auto_compact_token_limit,
-        transport::{ChatGateway, ResponsesGateway, ResponsesTransport},
-    },
     durability::{
         BranchCursor, BranchExport, BranchPage, InitialSettings, SessionRecord, SessionStore,
     },
@@ -50,6 +50,15 @@ use nanocode::{
         Submitted, TurnInbox, TurnRecord, TurnState,
     },
     tool_contract::{Tool, ToolCollection},
+};
+#[cfg(feature = "full")]
+use nanocode::{
+    CodexHarness, Model, OpenAi,
+    agent::ExecutionEnvironment,
+    codex::{
+        CONTEXT_WINDOW_TOKENS, OpenAiAuth, auto_compact_token_limit,
+        transport::{ChatGateway, ResponsesGateway, ResponsesTransport},
+    },
     turnlog::{CHILD_SCOPE_CHARS, Effects, OneLog, Policy},
 };
 use nanocode_code_mode::remote::PLACEMENT_INSTRUCTIONS;
@@ -60,9 +69,11 @@ use serde_json::{Map, Value, json, value::RawValue};
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Provider {
+    #[cfg(feature = "full")]
     Antigravity,
     #[default]
     Claude,
+    #[cfg(feature = "full")]
     Codex,
 }
 
@@ -179,21 +190,25 @@ enum Gateway {
 impl Provider {
     fn model(self) -> ModelSelection {
         match self {
+            #[cfg(feature = "full")]
             Self::Antigravity => nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL,
             ),
             Self::Claude => ModelSelection::Claude(ClaudeModel::Opus55),
+            #[cfg(feature = "full")]
             Self::Codex => ModelSelection::Codex(Model::Sol),
         }
     }
 
     fn select(self, model: &str) -> Result<ModelSelection, String> {
         let selection = match self {
+            #[cfg(feature = "full")]
             Self::Antigravity => nanocode::antigravity::AntigravityHarness::selection(model),
             Self::Claude => model.parse::<ClaudeModel>().map_or_else(
                 |_| ModelSelection::new(HarnessFamily::Claude, model),
                 ModelSelection::Claude,
             ),
+            #[cfg(feature = "full")]
             Self::Codex => model
                 .parse::<Model>()
                 .map(ModelSelection::Codex)
@@ -373,7 +388,7 @@ struct Configuration {
     #[serde(default)]
     prompt_hand: Option<String>,
     #[serde(default)]
-    code_mode: bool,
+    code_mode: Option<bool>,
     #[serde(default)]
     event_coalesce_ms: u64,
     #[serde(default)]
@@ -495,6 +510,7 @@ impl Environment {
         }
     }
 
+    #[cfg(feature = "full")]
     fn codex(&self) -> ExecutionEnvironment {
         let timezone: Arc<str> = self.timezone.as_deref().unwrap_or("Etc/UTC").into();
         let zone = Arc::clone(&timezone);
@@ -569,11 +585,14 @@ impl Configuration {
             Provider::Claude if claude.is_some() => {
                 Err("providers.claude names the session's own provider, which the top-level fields configure".into())
             }
+            #[cfg(feature = "full")]
             Provider::Codex if codex.is_some() => {
                 Err("providers.codex names the session's own provider, which the top-level fields configure".into())
             }
             Provider::Claude => Ok((Some(root), codex, None)),
+            #[cfg(feature = "full")]
             Provider::Codex => Ok((claude, Some(root), None)),
+            #[cfg(feature = "full")]
             Provider::Antigravity => Ok((claude, codex, Some(root))),
         }
     }
@@ -609,7 +628,9 @@ struct Annotation {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Command {
+    #[cfg(feature = "full")]
     Board(board::Request),
+    #[cfg(feature = "full")]
     HandOpen {
         #[serde(default)]
         name: Option<String>,
@@ -630,10 +651,13 @@ enum Command {
         #[serde(default)]
         tools_only: bool,
     },
+    #[cfg(feature = "full")]
     HandConnect {},
+    #[cfg(feature = "full")]
     HandFrame {
         text: String,
     },
+    #[cfg(feature = "full")]
     HandClosed {},
     Configure {
         #[serde(default)]
@@ -645,7 +669,11 @@ enum Command {
         #[serde(default)]
         gate_shard: bool,
         #[serde(default)]
+        live: Option<bool>,
+        #[serde(default)]
         memory_budget: Option<u64>,
+        #[serde(default)]
+        published: Option<bool>,
         #[serde(default)]
         restarts: Option<u64>,
         #[serde(default)]
@@ -941,7 +969,9 @@ impl WorkspaceToolSelection {
         match (self, provider) {
             (Self::All(tools), _) => Some(*tools),
             (Self::Providers { claude, .. }, Provider::Claude) => *claude,
+            #[cfg(feature = "full")]
             (Self::Providers { codex, .. }, Provider::Codex) => *codex,
+            #[cfg(feature = "full")]
             (Self::Providers { .. }, Provider::Antigravity) => None,
         }
     }
@@ -970,7 +1000,9 @@ impl WebSearch {
         match (self, provider) {
             (Self::All(enabled), _) => *enabled,
             (Self::Providers { claude, .. }, Provider::Claude) => *claude,
+            #[cfg(feature = "full")]
             (Self::Providers { codex, .. }, Provider::Codex) => *codex,
+            #[cfg(feature = "full")]
             (Self::Providers { .. }, Provider::Antigravity) => true,
         }
     }
@@ -1053,6 +1085,7 @@ async fn fire_root_region(client: &ClaudeClient, session: &str) {
 
 const SEQ_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
 
+#[cfg(feature = "full")]
 async fn log(scope: &str) -> Result<Arc<Log>, String> {
     if let Some(log) = LOGS.with_borrow(|logs| logs.get(scope).cloned()) {
         return Ok(log);
@@ -1072,6 +1105,7 @@ async fn log(scope: &str) -> Result<Arc<Log>, String> {
         .transpose()?;
     let max_tail_bytes = store::value_limit()
         .map_or(Policy::MAX_TAIL_BYTES, |limit| limit.min(Policy::MAX_TAIL_BYTES));
+    let defaults = Policy::default();
     let over = OneLog::over(
         threads::threads().await.map_err(text)?,
         scope,
@@ -1081,9 +1115,9 @@ async fn log(scope: &str) -> Result<Arc<Log>, String> {
             max_row_bytes,
             max_tail_bytes: Some(max_tail_bytes),
             restarts: RESTARTS.get().unwrap_or(u64::MAX),
-            retain_finished: RETAIN_FINISHED.get(),
+            retain_finished: RETAIN_FINISHED.get().or(defaults.retain_finished),
             snapshot_ratio: 1,
-            ..Policy::default()
+            ..defaults
         },
     )
     .await
@@ -1097,6 +1131,14 @@ async fn log(scope: &str) -> Result<Arc<Log>, String> {
                 .or_insert_with(|| Arc::new(Log::One(opened))),
         )
     }))
+}
+
+#[cfg(not(feature = "full"))]
+async fn log(scope: &str) -> Result<Arc<Log>, String> {
+    LOGS.with_borrow(|logs| logs.get(scope).cloned())
+        .ok_or_else(|| {
+            format!("thread {scope} has no gate log open, and this module keeps no other log")
+        })
 }
 
 async fn gate_log(scope: &str, session_id: &str) -> Result<Arc<Log>, String> {
@@ -1275,6 +1317,7 @@ fn claude_harness(
     (harness, client)
 }
 
+#[cfg(feature = "full")]
 fn antigravity_harness(
     endpoint: Endpoint,
     google: Google,
@@ -1364,8 +1407,10 @@ fn antigravity_harness(
     })
 }
 
+#[cfg(feature = "full")]
 const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
+#[cfg(feature = "full")]
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one session setting of the Codex harness"
@@ -1476,12 +1521,22 @@ fn codex_harness(
     })
 }
 
+#[cfg_attr(
+    not(feature = "full"),
+    expect(
+        irrefutable_let_patterns,
+        reason = "a module without the turn log opens only gate log sessions"
+    )
+)]
 async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let coalesce = Duration::from_millis(config.event_coalesce_ms);
     let model = config.model().map_err(configuration)?;
     let subagent_models = config.subagent_models().map_err(configuration)?;
     let thinking = config.thinking().map_err(configuration)?;
-    if config.code_mode && config.remote {
+    let code_mode = config
+        .code_mode
+        .unwrap_or(cfg!(feature = "full") && !config.remote);
+    if code_mode && config.remote {
         return Err(configuration(
             "code_mode runs cells in this host; leave remote unset",
         ));
@@ -1496,7 +1551,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         )));
     }
     let placement = config.remote || config.hands;
-    let local = config.code_mode;
+    let local = code_mode;
     let instructions = |application: Option<&str>| application.unwrap_or_default().to_owned();
     let resolve = |environment: Option<Environment>| {
         environment
@@ -1504,6 +1559,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .transpose()
             .map_err(configuration)
     };
+    #[cfg(feature = "full")]
     let codex_environment = resolve(match &config.environment {
         Some(environment) => Some(environment.clone()),
         None => placement.then(Environment::default),
@@ -1523,6 +1579,13 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
     let environment = resolve(environment)?;
     let (claude, codex, antigravity) = config.endpoints().map_err(configuration)?;
+    #[cfg(not(feature = "full"))]
+    if codex.is_some() || antigravity.is_some() || code_mode {
+        return Err(configuration(
+            "this module runs Claude sessions without Code Mode cells: leave providers.codex unset and code_mode unset or false",
+        ));
+    }
+    #[cfg(feature = "full")]
     let antigravity = antigravity
         .map(|endpoint| {
             antigravity_harness(
@@ -1613,6 +1676,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         log.settle_durably();
     }
     let store = log.session_store()?;
+    #[cfg(feature = "full")]
     let codex_search = codex
         .as_ref()
         .filter(|endpoint| {
@@ -1628,6 +1692,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 endpoint.subscription,
             )
         });
+    #[cfg(feature = "full")]
     let codex = match codex {
         Some(endpoint) => {
             let default = match config.provider {
@@ -1688,6 +1753,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .any(|tool| tool.name() == name || tool.name() == "web_search")
     };
     let host_search = [host_tool("WebSearch"), host_tool("web__run")];
+    #[cfg(feature = "full")]
     let host_image = config
         .tools
         .iter()
@@ -1698,13 +1764,16 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
     }
     shared.extend(tools::tools(config.tools));
+    #[cfg(feature = "full")]
     let codex_hosted_search = model
         .as_codex()
         .is_some_and(|model| !model.uses_responses_lite());
     let search = |family: Provider| -> Option<Arc<dyn Tool>> {
         let replaced = match family {
             Provider::Claude => host_search[0],
+            #[cfg(feature = "full")]
             Provider::Codex => host_search[1] || codex_hosted_search,
+            #[cfg(feature = "full")]
             Provider::Antigravity => true,
         };
         if !config.web_search.enabled(family) || replaced {
@@ -1717,6 +1786,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                     claude_search_tokens.flatten(),
                 )) as Arc<dyn Tool>
             }),
+            #[cfg(feature = "full")]
             Provider::Codex => codex_search
                 .as_ref()
                 .map(|(endpoint, prefix, subscription)| {
@@ -1727,10 +1797,15 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                         nanocode::codex_tools::web_search_tool(endpoint, *prefix, transport)
                     }) as Arc<dyn Tool>
                 }),
+            #[cfg(feature = "full")]
             Provider::Antigravity => None,
         }
     };
+    #[cfg(feature = "full")]
     let image_root = config.workspace.clone();
+    #[cfg(not(feature = "full"))]
+    let image = |_: Provider| -> Option<Arc<dyn Tool>> { None };
+    #[cfg(feature = "full")]
     let image = |family: Provider| -> Option<Arc<dyn Tool>> {
         if !matches!(family, Provider::Codex) || host_image {
             return None;
@@ -1765,6 +1840,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 Arc::new(workspace::HostFiles),
                 Arc::new(workspace::HostShell),
             ),
+            #[cfg(feature = "full")]
             (Some(root), WorkspaceTools::All, Provider::Codex) => {
                 nanocode::codex_tools::host_tools(
                     root.into(),
@@ -1772,6 +1848,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                     Arc::new(workspace::HostShell),
                 )
             }
+            #[cfg(feature = "full")]
             (Some(root), WorkspaceTools::All, Provider::Antigravity) => {
                 nanocode::antigravity::host_tools(
                     root.into(),
@@ -1785,6 +1862,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             (Some(root), WorkspaceTools::Files, Provider::Claude) => {
                 nanocode::claude::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
             }
+            #[cfg(feature = "full")]
             (Some(root), WorkspaceTools::Files, Provider::Codex) => {
                 nanocode::codex_tools::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
             }
@@ -1805,6 +1883,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         if !(placement || local) {
             return Ok(tools);
         }
+        #[cfg(feature = "full")]
         let aliases = ["exec_command", "write_stdin", "apply_patch"]
             .into_iter()
             .filter(|name| {
@@ -1817,14 +1896,14 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .into_builder()
             .without_defaults()
             .code_mode_host(executors.clone());
-        match local && !config.hands {
+        #[cfg(feature = "full")]
+        let builder = match local && !config.hands {
             true => {
                 builder.code_tools_heading(cells::globals(config.workspace.is_some(), &aliases))
             }
             false => builder,
-        }
-        .build()
-        .map_err(configuration)
+        };
+        builder.build().map_err(configuration)
     };
     let gated =
         |tools: Tools, settings: nanocode::tool_contract::ToolSettings, family: Provider| {
@@ -1865,6 +1944,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             nanocode::ImageHistory::default().with_blob_store(Arc::new(store::WorkerBlobs)),
         );
     }
+    #[cfg(feature = "full")]
     if let Some(harness) = antigravity {
         builder = builder.google(harness).tools(gated(
             selected(Provider::Antigravity)?,
@@ -1879,6 +1959,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             Provider::Claude,
         )?));
     }
+    #[cfg(feature = "full")]
     if let Some(harness) = codex {
         let hosted_search =
             codex_hosted_search && config.web_search.enabled(Provider::Codex) && !host_search[1];
@@ -1913,6 +1994,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .as_deref()
             .unwrap_or(if local { "local" } else { "default" })
             .into();
+        #[cfg(feature = "full")]
         let host: Arc<dyn CodeModeHost> = if local {
             Arc::new(
                 cells::host(config.workspace.as_deref())
@@ -1922,6 +2004,12 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             let host = remote::host(None, &config.scope).await?;
             Arc::new(host.with_tool_selection(hand_tools.clone()))
         };
+        #[cfg(not(feature = "full"))]
+        let host: Arc<dyn CodeModeHost> = Arc::new(
+            remote::host(None, &config.scope)
+                .await?
+                .with_tool_selection(hand_tools.clone()),
+        );
         executors.insert(Arc::clone(&name), host);
         if local && config.hands {
             executors.set_fallback(Some(name));
@@ -2396,8 +2484,11 @@ fn models() -> Value {
             )
         })
         .collect::<Vec<_>>();
+    #[cfg(feature = "full")]
     let vercel = ResponsesGateway::vercel();
+    #[cfg(feature = "full")]
     let workers_ai = ChatGateway::workers_ai("catalog");
+    #[cfg(feature = "full")]
     let codex = Model::ALL
         .into_iter()
         .chain([Model::Glm53, Model::Kimi, Model::Mimo])
@@ -2424,6 +2515,7 @@ fn models() -> Value {
             )
         })
         .collect::<Vec<_>>();
+    #[cfg(feature = "full")]
     let antigravity = [nanocode::antigravity::DEFAULT_MODEL]
         .into_iter()
         .map(|model| {
@@ -2437,11 +2529,15 @@ fn models() -> Value {
             )
         })
         .collect::<Vec<_>>();
-    json!({"harnesses": [
+    #[cfg(feature = "full")]
+    let harnesses = json!({"harnesses": [
         {"id": "claude", "models": claude},
         {"id": "codex", "models": codex},
         {"id": "antigravity", "models": antigravity},
-    ]})
+    ]});
+    #[cfg(not(feature = "full"))]
+    let harnesses = json!({"harnesses": [{"id": "claude", "models": claude}]});
+    harnesses
 }
 
 fn executed<T: Serialize>(future: impl Future<Output = Result<T, String>> + 'static) -> Executed {
@@ -2450,7 +2546,9 @@ fn executed<T: Serialize>(future: impl Future<Output = Result<T, String>> + 'sta
 
 fn execute(command: Command) -> Executed {
     match command {
+        #[cfg(feature = "full")]
         Command::Board(request) => executed(board::execute(request)),
+        #[cfg(feature = "full")]
         Command::HandOpen {
             name,
             workspace,
@@ -2475,15 +2573,20 @@ fn execute(command: Command) -> Executed {
             })
             .await
         }),
+        #[cfg(feature = "full")]
         Command::HandConnect {} => executed(hand::connect()),
+        #[cfg(feature = "full")]
         Command::HandFrame { text } => executed(async move { hand::receive(&text) }),
+        #[cfg(feature = "full")]
         Command::HandClosed {} => executed(hand::closed()),
         Command::Configure {
             blob_threshold,
             chain_bytes_max,
             gate_log,
             gate_shard,
+            live,
             memory_budget,
+            published,
             restarts,
             retain_finished,
             sole_writer,
@@ -2498,6 +2601,7 @@ fn execute(command: Command) -> Executed {
             GATE_LOG.set(gate_log);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
+            events::configure(live.unwrap_or(true), published.unwrap_or(true));
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);

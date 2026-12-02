@@ -323,8 +323,8 @@ dependencies = [
  "nanocode-backend-antigravity",
  "nanocode-backend-claude",
  "nanocode-backend-codex",
+ "nanocode-backend-codex-client",
  "nanocode-code-mode",
- "nanocode-computer",
  "nanocode-durability",
  "nanocode-gatelog",
  "nanocode-gates",
@@ -395,8 +395,6 @@ version = "0.7.0"
 dependencies = [
  "nanocode-agent",
  "nanocode-agent-core",
- "nanocode-computer",
- "nanocode-computer-repl",
  "nanocode-durability",
  "nanocode-executor",
  "nanocode-home",
@@ -692,38 +690,6 @@ name = "nanocode-compression"
 version = "0.7.0"
 dependencies = [
  "nanocode-sys",
-]
-
-[[package]]
-name = "nanocode-computer"
-version = "0.7.0"
-dependencies = [
- "nanocode-computer-repl",
- "nanocode-executor",
- "nanocode-io",
- "nanocode-jpeg",
- "nanocode-mcp",
- "nanocode-mcp-tools",
- "nanocode-platform",
- "nanocode-sync",
- "nanocode-sys",
- "nanocode-tool-contracts",
- "serde_json",
-]
-
-[[package]]
-name = "nanocode-computer-repl"
-version = "0.7.0"
-dependencies = [
- "nanocode-executor",
- "nanocode-io",
- "nanocode-platform",
- "nanocode-sync",
- "nanocode-sys",
- "nanocode-tool-contracts",
- "nanocode-types",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1168,6 +1134,7 @@ name = "nanocode-tool-runtime"
 version = "0.7.0"
 dependencies = [
  "nanocode-code-mode",
+ "nanocode-digest",
  "nanocode-durability-core",
  "nanocode-executor",
  "nanocode-home",

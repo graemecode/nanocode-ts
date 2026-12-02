@@ -556,8 +556,8 @@ export type HostOptions = {
   log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number
-  published(events: LoggedEvent[], bytes: number[]): void
   live?(events: LoggedEvent[]): void
+  published?(events: LoggedEvent[], bytes: number[]): void
   wake?(): void
   websocket_message_bytes_max?: number
 }

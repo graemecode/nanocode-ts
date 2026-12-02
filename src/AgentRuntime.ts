@@ -873,7 +873,7 @@ async function create(
         case 'events': {
           state.counters.event_batches++
           state.counters.events += request.events.length
-          state.options.published(request.events, request.bytes)
+          state.options.published?.(request.events, request.bytes)
           internal.notify()
           return null
         }
@@ -1476,7 +1476,7 @@ async function create(
             provider: config.provider ?? 'claude',
             remote: state.remote,
             hands: state.hands,
-            code_mode: config.code_mode ?? !state.remote,
+            code_mode: config.code_mode,
             event_coalesce_ms: config.event_coalesce_ms ?? 0,
             tools: config.tools ?? [],
           },
@@ -1951,9 +1951,11 @@ async function create(
     options.gate_log !== undefined ||
     options.gate_shard !== undefined ||
     options.log_chain_bytes_max !== undefined ||
+    options.live === undefined ||
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
     options.memory_budget !== undefined ||
+    options.published === undefined ||
     sql.sole_writer !== undefined ||
     options.websocket_message_bytes_max !== undefined ||
     options.blobs
@@ -1965,7 +1967,9 @@ async function create(
       chain_bytes_max: options.log_chain_bytes_max,
       gate_log: options.gate_log,
       gate_shard: options.gate_shard !== undefined,
+      live: options.live !== undefined,
       memory_budget: options.memory_budget,
+      published: options.published !== undefined,
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,
       sole_writer: sql.sole_writer,

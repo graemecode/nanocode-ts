@@ -82,6 +82,7 @@ if (!binaryen) {
 }
 const wasmFeatures = ["--enable-bulk-memory", "--enable-bulk-memory-opt", "--enable-exception-handling", "--enable-multivalue", "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-reference-types", "--enable-sign-ext", "--enable-simd"];
 const oneCallerInlineMaxSize = 100;
+const gatesStackBytes = 524288;
 function optimize(input, output, flags = ["-O1"]) {
   const result = spawnSync(join(binaryen, "bin", "wasm-opt"), [...flags, ...wasmFeatures, input, "-o", output], { stdio: "inherit" });
   if (result.error) throw result.error;
@@ -134,6 +135,15 @@ const bytes = readFileSync(optimized);
 let previous;
 try { previous = readFileSync("dist/nanocode_wasm.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previous?.equals(bytes)) writeFileSync("dist/nanocode_wasm.wasm", bytes);
+
+const gates = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "wasm", "--no-default-features", "--features", "agents", "--target-dir", "target/gates"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: [process.env.RUSTFLAGS, "--cfg nanocode_claude_only", "-C link-arg=-zstack-size=" + gatesStackBytes].filter(Boolean).join(" ") } });
+if (gates.error) throw gates.error;
+if (gates.status !== 0) process.exit(gates.status ?? 1);
+optimize("target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm.wasm", "target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm_gates.opt.wasm", ["-O3", "--one-caller-inline-max-function-size=" + oneCallerInlineMaxSize, "-Oz"]);
+const gatesBytes = readFileSync("target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm_gates.opt.wasm");
+let previousGates;
+try { previousGates = readFileSync("dist/nanocode_wasm_gates.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+if (!previousGates?.equals(gatesBytes)) writeFileSync("dist/nanocode_wasm_gates.wasm", gatesBytes);
 
 const board = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "board", "--no-default-features", "--target-dir", "target/board"], { stdio: "inherit" });
 if (board.error) throw board.error;
