@@ -7,6 +7,8 @@ import { parseArgs } from 'node:util'
 const root = join(import.meta.dirname, '..')
 const { values } = parseArgs({
   options: {
+    budget: { type: 'string' },
+    chain: { type: 'string' },
     dist: { type: 'string', default: join(root, 'dist') },
     layout: { type: 'string', default: 'log' },
     output: { type: 'string' },
@@ -16,7 +18,8 @@ const { values } = parseArgs({
 })
 const config = JSON.parse(readFileSync(join(root, 'scripts', 'turns.json'), 'utf8'))
 const variant = values.workload === undefined ? {} : config.variants[values.workload]
-if (variant === undefined) throw new Error('scripts/turns.json names no workload ' + values.workload)
+if (variant === undefined)
+  throw new Error('scripts/turns.json names no workload ' + values.workload)
 const workload = { ...config.workload, ...variant }
 const points = values.turns === undefined ? workload.turns : values.turns.split(',').map(Number)
 const name = values.workload ?? 'compacted'
@@ -234,7 +237,9 @@ function storage(file, meter) {
       const columns = statement.columns().map((column) => column.name)
       statement.setReturnArrays(true)
       const before = total()
-      const bound = bindings.map((value) => (value instanceof ArrayBuffer ? new Uint8Array(value) : value))
+      const bound = bindings.map((value) =>
+        value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+      )
       const arrays = columns.length ? statement.all(...bound) : []
       if (!columns.length) statement.run(...bound)
       const rowsWritten = total() - before
@@ -262,7 +267,8 @@ function storage(file, meter) {
         into.statements++
         if (table === 'nanocode_log')
           for (const value of bindings)
-            if (typeof value === 'string' && value.startsWith('s')) now.snapshot_bytes += valueBytes(value)
+            if (typeof value === 'string' && value.startsWith('s'))
+              now.snapshot_bytes += valueBytes(value)
       }
       return {
         one: () => rows[0],
@@ -318,9 +324,15 @@ function session() {
           blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
           gate_log: values.layout === 'gates' ? true : undefined,
           live() {},
+          log_chain_bytes_max: values.chain === undefined ? undefined : Number(values.chain),
           log_restarts: workload.logRestarts,
           log_retained_turns: workload.retainedTurns,
-          memory_budget: Sql.valueLimitBytes,
+          memory_budget:
+            values.budget === undefined
+              ? Sql.valueLimitBytes
+              : values.budget === 'none'
+                ? undefined
+                : Number(values.budget),
           published() {},
           wake() {},
         },
@@ -504,7 +516,10 @@ for (const turns of points) {
   console.log(JSON.stringify(line))
   lines.push(line)
 }
-writeFileSync(join(output, 'turns.jsonl'), lines.map((line) => JSON.stringify(line)).join('\n') + '\n')
+writeFileSync(
+  join(output, 'turns.jsonl'),
+  lines.map((line) => JSON.stringify(line)).join('\n') + '\n',
+)
 
 const first = lines[0]
 const failures = []
@@ -521,17 +536,49 @@ for (const metric of flat) {
   const shown = lines.map((line) => Math.round(line[metric])).join(' / ')
   const growth = Math.max(...lines.map((line) => line[metric])) / first[metric]
   console.error(
-    metric + ' (' + config.metrics[metric] + '): ' + shown + ', ' + growth.toFixed(2) + 'x of ' + config.budget.growth + 'x',
+    metric +
+      ' (' +
+      config.metrics[metric] +
+      '): ' +
+      shown +
+      ', ' +
+      growth.toFixed(2) +
+      'x of ' +
+      config.budget.growth +
+      'x',
   )
   if (growth > config.budget.growth && workload.gates.includes(metric))
     failures.push(
-      metric + ' grows ' + growth.toFixed(2) + 'x from ' + first.turns + ' to ' + lines.at(-1).turns + ' turns, more than ' + config.budget.growth + 'x',
+      metric +
+        ' grows ' +
+        growth.toFixed(2) +
+        'x from ' +
+        first.turns +
+        ' to ' +
+        lines.at(-1).turns +
+        ' turns, more than ' +
+        config.budget.growth +
+        'x',
     )
 }
 for (const line of lines) {
-  console.error('cold claim after ' + line.turns + ' turns replays ' + line.tail_rows + ' rows of ' + config.budget.tailRows)
+  console.error(
+    'cold claim after ' +
+      line.turns +
+      ' turns replays ' +
+      line.tail_rows +
+      ' rows of ' +
+      config.budget.tailRows,
+  )
   if (line.tail_rows > config.budget.tailRows && workload.gates.includes('tail_rows'))
-    failures.push('a cold claim after ' + line.turns + ' turns replays ' + line.tail_rows + ' rows, more than ' + config.budget.tailRows)
+    failures.push(
+      'a cold claim after ' +
+        line.turns +
+        ' turns replays ' +
+        line.tail_rows +
+        ' rows, more than ' +
+        config.budget.tailRows,
+    )
 }
 if (failures.length > 0) {
   console.error(failures.join('\n') + '\nfind which cost grows with the history before releasing')

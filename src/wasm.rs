@@ -639,6 +639,8 @@ enum Command {
         #[serde(default)]
         blob_threshold: Option<usize>,
         #[serde(default)]
+        chain_bytes_max: Option<usize>,
+        #[serde(default)]
         gate_log: bool,
         #[serde(default)]
         gate_shard: bool,
@@ -886,6 +888,7 @@ thread_local! {
     static LOGS: RefCell<HashMap<String, Arc<Log>>> = RefCell::new(HashMap::new());
     static BLOB_THRESHOLD: Cell<Option<usize>> = const { Cell::new(None) };
     static GATE_LOG: Cell<bool> = const { Cell::new(false) };
+    static CHAIN_BYTES_MAX: Cell<Option<usize>> = const { Cell::new(None) };
     static RESTARTS: Cell<Option<u64>> = const { Cell::new(None) };
     static RETAIN_FINISHED: Cell<Option<usize>> = const { Cell::new(None) };
     static MEMORY_BUDGET: RefCell<Option<nanocode_sync::Budget>> = const { RefCell::new(None) };
@@ -1073,6 +1076,7 @@ async fn log(scope: &str) -> Result<Arc<Log>, String> {
         threads::threads().await.map_err(text)?,
         scope,
         &Policy {
+            chain_bytes_max: CHAIN_BYTES_MAX.get(),
             effects: Effects::default(),
             max_row_bytes,
             max_tail_bytes: Some(max_tail_bytes),
@@ -2476,6 +2480,7 @@ fn execute(command: Command) -> Executed {
         Command::HandClosed {} => executed(hand::closed()),
         Command::Configure {
             blob_threshold,
+            chain_bytes_max,
             gate_log,
             gate_shard,
             memory_budget,
@@ -2489,6 +2494,7 @@ fn execute(command: Command) -> Executed {
                 return Err("gate_shard takes gate_log".to_owned());
             }
             BLOB_THRESHOLD.set(blob_threshold);
+            CHAIN_BYTES_MAX.set(chain_bytes_max);
             GATE_LOG.set(gate_log);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);

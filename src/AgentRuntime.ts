@@ -1950,6 +1950,7 @@ async function create(
     sql.value_limit !== undefined ||
     options.gate_log !== undefined ||
     options.gate_shard !== undefined ||
+    options.log_chain_bytes_max !== undefined ||
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
     options.memory_budget !== undefined ||
@@ -1961,6 +1962,7 @@ async function create(
       blob_threshold: options.blobs
         ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
         : undefined,
+      chain_bytes_max: options.log_chain_bytes_max,
       gate_log: options.gate_log,
       gate_shard: options.gate_shard !== undefined,
       memory_budget: options.memory_budget,
