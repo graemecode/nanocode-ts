@@ -1,7 +1,12 @@
 import { env as bound } from 'cloudflare:workers'
 import { App, Forward } from 'nanocode-ts-bench-app'
 
-type Env = App.Env & { ACCESS_TOKEN: string; MODEL_URL: string }
+type Env = App.Env & {
+  ACCESS_TOKEN: string
+  BENCH_LIVE?: string
+  BENCH_STREAM?: string
+  MODEL_URL: string
+}
 
 type Tracked = { bytes: number; memory: WeakRef<WebAssembly.Memory> }
 
@@ -171,6 +176,14 @@ type Trace = {
 
 const traceLength = 4096
 
+const markLength = 512
+
+const stackFrames = 16
+
+const marks: { after: string; bytes: number; stack: string }[] = []
+
+Error.stackTraceLimit = 64
+
 const traces = new Map<number, Trace>()
 
 function traced(counted: Counted, op: string, peak: number) {
@@ -236,6 +249,26 @@ function counting(
   const dispatchBody = host['dispatch_body']
   const wrapped = {
     ...host,
+    heap_mark: (bytes: number) => {
+      const stack = (new Error().stack ?? '')
+        .split('\n')
+        .slice(2)
+        .map((line) =>
+          line
+            .trim()
+            .replace(/^at /, '')
+            .replace(/ \(.*\)$/, ''),
+        )
+        .filter(
+          (line) =>
+            !/heap_mark|GlobalAlloc|alloc::|__rust|__rdl|RawVec|raw_vec|large_added/.test(line),
+        )
+        .slice(0, stackFrames)
+        .join(' < ')
+      const last = heap.trace.at(-1)?.op ?? 'start'
+      marks.push({ after: last, bytes, stack })
+      if (marks.length > markLength) marks.shift()
+    },
     dispatch: (id: number, pointer: number, length: number) => {
       if (hold.counted) {
         const op = named(pointer, length)
@@ -334,6 +367,7 @@ Object.assign(globalThis, {
       memoryAtPeak: heap.memoryAtPeak,
       stepAtPeak: heap.stepAtPeak,
       steps: Object.fromEntries(heap.steps),
+      marks: marks.splice(0),
       trace: heap.trace,
     })
     heap.budgetPeak = 0
@@ -378,6 +412,8 @@ export const nanocode = App.create<Env>({
       },
     }),
   hands: 'attached',
+  liveDeltas: options.BENCH_LIVE !== 'false',
+  streamToolInput: options.BENCH_STREAM !== 'false',
   subagents: false,
   tools: {
     call: async (call) => {

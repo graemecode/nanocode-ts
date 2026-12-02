@@ -14,6 +14,7 @@ type Build = { name: string; root: string; wasm: string }
 type Config = {
   budgets: (number | null)[]
   builds: Build[]
+  gates: Map<string, number>
   growInput: number
   growThinking: number
   repeat: number
@@ -105,9 +106,18 @@ function parse(argv: readonly string[]): Config {
       if (!match) throw new Error('--thinking takes <megabytes>x<rounds> entries, got ' + spec)
       return { megabytes: Number(match[1]), rounds: Number(match[2]) }
     })
+  const gates = new Map<string, number>()
+  for (const spec of (flags.get('gate') ?? '').split(',').filter(Boolean)) {
+    const at = spec.lastIndexOf('=')
+    const limit = Number(spec.slice(at + 1))
+    if (at <= 0 || !Number.isFinite(limit) || limit <= 0)
+      throw new Error('--gate takes <step label>=<MiB> entries, got ' + spec)
+    gates.set(spec.slice(0, at), limit * mebibyte)
+  }
   return {
     budgets,
     builds,
+    gates,
     growInput: numbers('grow-input', '2')[0]!,
     growThinking: numbers('grow-thinking', '2')[0]!,
     repeat: numbers('repeat', '1')[0]!,
@@ -903,6 +913,8 @@ function configFile(
     REMOTE_MAX_FRAME_BYTES: '1048576',
     REMOTE_TIMEOUT_MS: '30000',
     RUNTIME_MEMORY_BUDGET_BYTES: String(runtimeBudget),
+    ...(process.env.BENCH_LIVE ? { BENCH_LIVE: process.env.BENCH_LIVE } : {}),
+    ...(process.env.BENCH_STREAM ? { BENCH_STREAM: process.env.BENCH_STREAM } : {}),
   })
 }
 
@@ -996,3 +1008,42 @@ Fs.writeFileSync(
 )
 if (endpoint.anomalies.length)
   console.log('anomalies:\n' + endpoint.anomalies.slice(0, 40).join('\n'))
+
+const refused: string[] = []
+for (const [label, limit] of options.gates) {
+  const gated = all.filter((result) => result.label === label)
+  if (gated.length === 0) refused.push('gate ' + label + ': no step ran with this label')
+  for (const result of gated) {
+    const verdict = result.peak.wasm > limit ? 'FAIL' : 'ok'
+    console.log(
+      'gate ' +
+        label +
+        ' ' +
+        result.build +
+        ' ' +
+        result.budget +
+        ': wasm ' +
+        mib(result.peak.wasm) +
+        ' MiB of ' +
+        mib(limit) +
+        ' ' +
+        verdict,
+    )
+    if (verdict === 'FAIL')
+      refused.push(
+        'gate ' +
+          label +
+          ' ' +
+          result.build +
+          ' ' +
+          result.budget +
+          ': ' +
+          mib(result.peak.wasm) +
+          ' MiB',
+      )
+  }
+}
+if (refused.length) {
+  console.error(refused.join('\n'))
+  process.exit(1)
+}

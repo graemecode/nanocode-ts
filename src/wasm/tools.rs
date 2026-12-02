@@ -5,10 +5,10 @@ use nanocode::{
     tool_contract::{Tool, ToolContext},
 };
 use nanocode_code_mode::embedded::HostFuture;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::bridge::call;
+use super::bridge::call_with;
 
 #[derive(Deserialize)]
 pub struct HostTool {
@@ -22,6 +22,14 @@ pub struct HostTool {
 }
 
 struct Bridge;
+
+#[derive(Serialize)]
+struct ToolCall<'a> {
+    context: Value,
+    input: &'a Value,
+    name: &'a str,
+    op: &'static str,
+}
 
 impl FunctionHandler for Bridge {
     fn call<'a>(
@@ -40,14 +48,19 @@ impl FunctionHandler for Bridge {
                 "origin": context.host_context(),
                 "subagent": super::subagent(context.session_id()).await,
             });
-            call(json!({"op": "tool_call", "name": name, "input": input, "context": context}))
-                .await
-                .map_err(|error| {
-                    error
-                        .get("detail")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| error.to_string(), str::to_owned)
-                })
+            call_with(&ToolCall {
+                context,
+                input: &input,
+                name,
+                op: "tool_call",
+            })
+            .await
+            .map_err(|error| {
+                error
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| error.to_string(), str::to_owned)
+            })
         })
     }
 }
