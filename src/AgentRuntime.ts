@@ -37,6 +37,8 @@ const binaryOpNames: Record<number, string> = {
   10: 'sleep',
   20: 'http_start',
   21: 'turn_finished',
+  30: 'events',
+  31: 'live_events',
 }
 
 const okReply: { ok: unknown } = { ok: null }
@@ -507,6 +509,19 @@ async function create(
                 resolve(null)
               })
             })
+            break
+          }
+          case 30: {
+            const count =
+              raw[2]! | (raw[3]! << 8) | (raw[4]! << 16) | (raw[5]! << 24)
+            state.counters.event_batches++
+            state.counters.events += count
+            internal.notify()
+            result = null
+            break
+          }
+          case 31: {
+            result = null
             break
           }
           default: {

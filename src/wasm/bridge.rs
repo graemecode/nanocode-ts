@@ -102,6 +102,8 @@ pub enum OpTag {
     HttpRead = 1,
     HttpClose = 2,
     Sleep = 10,
+    Events = 30,
+    LiveEvents = 31,
 }
 
 pub fn encode_tag(tag: OpTag) -> Vec<u8> {

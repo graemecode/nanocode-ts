@@ -3,11 +3,10 @@ use std::cell::Cell;
 use nanocode_code_mode::remote::CodeModeExecutors;
 use nanocode::session_host::{InboxHost, LoggedEvent};
 use nanocode_code_mode::embedded::HostFuture;
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    bridge::{call_with, monotonic_ms},
+    bridge::{call_binary, call_with, monotonic_ms, encode_tag_u32, OpTag},
     remote,
 };
 
@@ -56,31 +55,14 @@ impl WorkerInbox {
     }
 }
 
-#[derive(Serialize)]
-struct Published<'a> {
-    op: &'static str,
-    events: &'a [LoggedEvent],
-    bytes: Vec<usize>,
-}
-
 pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
     if events.is_empty() || !PUBLISHED.get() {
         return Ok(());
     }
-    call_with(&Published {
-        op: "events",
-        events: &events,
-        bytes: events.iter().map(|event| event.event.get().len()).collect(),
-    })
-    .await
-    .map(drop)
-    .map_err(|error| error.to_string())
-}
-
-#[derive(Serialize)]
-struct Live<'a> {
-    op: &'static str,
-    events: &'a [LoggedEvent],
+    call_binary(encode_tag_u32(OpTag::Events, events.len() as u32))
+        .await
+        .map(drop)
+        .map_err(|error| error.to_string())
 }
 
 impl InboxHost for WorkerInbox {
@@ -101,13 +83,10 @@ impl InboxHost for WorkerInbox {
             if events.is_empty() || !LIVE.get() {
                 return Ok(());
             }
-            call_with(&Live {
-                op: "live_events",
-                events: &events,
-            })
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string())
+            call_binary(encode_tag_u32(OpTag::LiveEvents, events.len() as u32))
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
         })
     }
 
