@@ -1608,7 +1608,7 @@ async function create(
         const cold = state.cold
         try {
           await configure(internal, sql, hostOptions)
-          if (hostOptions.gate_log && sql.sole_writer) {
+          if ((hostOptions.gate_log ?? true) && sql.sole_writer) {
             const checked = await sql.transaction(
               'log',
               'migrate_check',
@@ -1972,7 +1972,7 @@ async function create(
       }
       const resumable =
         hostOptions.resume === true &&
-        hostOptions.gate_log === true &&
+        (hostOptions.gate_log ?? true) === true &&
         hostOptions.gate_shard === undefined &&
         init.provider === 'claude' &&
         init.code_mode === false &&
@@ -2448,7 +2448,7 @@ async function create(
     throw new Error('gate_shard.shards must be a positive integer')
 
   await internal.instantiate()
-  if (!options.resume || !options.gate_log) await internal.warm()
+  if (!options.resume || !(options.gate_log ?? true)) await internal.warm()
 
   return self
 }
@@ -2460,7 +2460,7 @@ async function configure(
 ) {
   if (
     sql.value_limit !== undefined ||
-    options.gate_log !== undefined ||
+    (options.gate_log ?? true) ||
     options.log_at_risk !== undefined ||
     options.log_model_boundaries !== undefined ||
     options.gate_shard !== undefined ||
@@ -2478,7 +2478,7 @@ async function configure(
       blob_threshold: options.blobs
         ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
         : undefined,
-      gate_log: options.gate_log,
+      gate_log: options.gate_log ?? true,
       gate_shard: options.gate_shard !== undefined,
       live: options.live !== undefined,
       memory_budget: options.memory_budget,
