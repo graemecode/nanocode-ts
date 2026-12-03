@@ -30,6 +30,8 @@ export const cancelText = '\u0000nanocode:cancel'
 
 export const defaultEventCoalesceMs = 50
 
+export const defaultRetainedTurns = 8
+
 export const effortCommand = /^\/effort\s+(\S+)\s*$/
 
 export const handChannel = /^[A-Za-z0-9_-]{16,64}$/
@@ -51,7 +53,6 @@ const streamedWasmCalls = 20
 export type DriveReport = {
   run_id: string
   attempt: number
-  durability: Journal.Durability
   opened: boolean
   duration_ms: number
   replay_ms: number
@@ -84,7 +85,7 @@ type Gates = { retained_turns: number }
 
 type Rotating = { due(): boolean; hold?: Journal.Hold | undefined }
 
-type Layout = { gates: Gates | undefined; migrating: false } | { gates: Gates; migrating: true }
+type Layout = { gates: Gates; migrating: boolean }
 
 const turnLogTables = ['nanocode_checkpoint', 'nanocode_log']
 
@@ -214,7 +215,7 @@ export function create(options: create.Options = {}): create.ReturnType {
   }))
   const dispatch = options.dispatch ?? Gateway.dispatch()
   const gateway = options.endpoint ? options.gateway : 'vercel'
-  const durability = options.durability ?? 'on'
+  const gateLog = options.gateLog ?? { retainedTurns: defaultRetainedTurns }
   const owner = Symbol(options.name ?? 'nanocode')
 
   async function run(
@@ -272,11 +273,9 @@ export function create(options: create.Options = {}): create.ReturnType {
     const reused = retains ? warm : undefined
     const bound: Bound = reused?.bound ?? { counts, ctx, journal, publish: () => undefined }
     Object.assign(bound, { counts, ctx, journal, publish: publisher(ctx) })
-    const gates = layout.gates
-      ? { retained_turns: options.gateLog?.retainedTurns ?? layout.gates.retained_turns }
-      : undefined
+    const gates = { retained_turns: options.gateLog?.retainedTurns ?? layout.gates.retained_turns }
     const sql: Contracts.SqlHost = {
-      ...(gates ? { sole_writer: true } : {}),
+      sole_writer: true,
       transaction: (kind, operation, statements, access) =>
         bound.journal.transaction(kind, operation, statements, access),
     }
@@ -285,8 +284,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       (await AgentRuntime.instantiate(
         await (
           options.module ??
-          (gates &&
-          options.codeMode === false &&
+          (options.codeMode === false &&
           !layout.migrating &&
           session.provider === 'claude' &&
           !handed
@@ -295,9 +293,9 @@ export function create(options: create.Options = {}): create.ReturnType {
         )(),
         sql,
         {
-          ...(gates
-            ? { gate_log: true, log_retained_turns: gates.retained_turns, resume: true }
-            : {}),
+          gate_log: true,
+          log_retained_turns: gates.retained_turns,
+          resume: true,
           ...(layout.migrating ? { log_migrate_unfinished: true } : {}),
           published: (events) => {
             for (const logged of events) {
@@ -475,7 +473,6 @@ export function create(options: create.Options = {}): create.ReturnType {
                   await bound.journal.cover()
                   return callTool(bound.ctx, bound.journal, tools, name, input, signal, {
                     callId: call_id,
-                    gates: gates !== undefined,
                   })
                 },
               },
@@ -495,7 +492,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         executor.claim(runtime)
         await runtime.attach(handName, connection)
       }
-      if (layout.migrating && gates) await migrate(journal, runtime, counts, { gates })
+      if (layout.migrating) await migrate(journal, runtime, counts, { gates })
       counts.open_ms = performance.now() - opening
       if (arrived) {
         if (!plan && !wallet && !options.endpoint) void Gateway.preconnect()
@@ -674,8 +671,8 @@ export function create(options: create.Options = {}): create.ReturnType {
         ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
       const arrived = warm ? arrival(ctx, warm) : undefined
       const rotating = ctx.state().effects.get(rotateKey)?.status
-      if (rotating === 'completed' && options.gateLog?.rotate)
-        await rotate(ctx, options.gateLog.rotate, undefined, undefined)
+      if (rotating === 'completed' && gateLog.rotate)
+        await rotate(ctx, gateLog.rotate, undefined, undefined)
       if (
         rotatedAway(ctx.state()) ||
         (rotating !== 'pending' &&
@@ -685,7 +682,6 @@ export function create(options: create.Options = {}): create.ReturnType {
         options.report?.({
           run_id: ctx.runId,
           attempt: ctx.attempt,
-          durability,
           opened: false,
           duration_ms: performance.now() - started,
           replay_ms: 0,
@@ -728,31 +724,23 @@ export function create(options: create.Options = {}): create.ReturnType {
       const recorded = ctx.isMemoized(sessionKey)
         ? (ctx.state().effects.get(sessionKey)?.output as Session | undefined)
         : undefined
-      const gated = (chosen: Contracts.ModelProvider) =>
-        options.gateLog && (chosen === 'claude' || chosen === 'codex')
-          ? { retained_turns: options.gateLog.retainedTurns }
-          : undefined
       const rotated = (ctx.config as { rotated?: Rotated } | undefined)?.rotated
-      const rotation = options.gateLog?.rotate
-      let layout = ((): Layout => {
+      const rotation = gateLog.rotate
+      const layout = ((): Layout => {
         if (!recorded && rotated?.session.gates)
           return { gates: rotated.session.gates, migrating: false }
-        if (!recorded) return { gates: gated(provider), migrating: false }
-        const gates = recorded.gates ?? Journal.base(ctx.state())?.gates
+        const gates = recorded
+          ? (recorded.gates ?? Journal.base(ctx.state())?.gates)
+          : { retained_turns: gateLog.retainedTurns }
         if (gates) return { gates, migrating: false }
-        const wanted = gated(recorded.provider)
-        if (wanted) return { gates: wanted, migrating: true }
-        return { gates: undefined, migrating: false }
+        return { gates: { retained_turns: gateLog.retainedTurns }, migrating: true }
       })()
-      const opened = (chosen: Layout) =>
-        Journal.create(ctx, {
-          batchMs: options.batchMs,
-          durability: chosen.gates ? 'strict' : durability,
-          ...(chosen.gates ? { fold: true, markSettled: false, places: gateWrite } : {}),
-          ...(chosen.migrating ? { deferred: true } : {}),
-          replicas: options.replicas,
-        })
-      let journal = opened(layout)
+      const journal = Journal.create(ctx, {
+        fold: true,
+        places: gateWrite,
+        ...(layout.migrating ? { deferred: true } : {}),
+        replicas: options.replicas,
+      })
       const replay_ms = performance.now() - started
       const counts: Counts = { model_requests: 0, tool_calls: 0, models: [], open_ms: 0 }
       const reusable = (() => {
@@ -769,7 +757,6 @@ export function create(options: create.Options = {}): create.ReturnType {
         options.report?.({
           run_id: ctx.runId,
           attempt: ctx.attempt,
-          durability,
           opened: ended !== 'idle',
           duration_ms: performance.now() - turnStarted,
           replay_ms: served ? 0 : replay_ms,
@@ -785,7 +772,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         })
       const settle = async () => {
         await journal.settle()
-        if (layout.gates && !holdClosed(ctx.state()))
+        if (!holdClosed(ctx.state()))
           await ctx.effect(
             settledKey(journal.batches),
             { name: 'nanocode.settled', replay: 'safe', input: {} },
@@ -806,7 +793,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           ...(max_tokens ? { max_tokens } : {}),
           ...(service_tier ? { service_tier } : {}),
           ...(payer ? { payer } : {}),
-          ...(layout.gates ? { gates: layout.gates } : {}),
+          gates: layout.gates,
         }
         const recording = ctx.effect(
           sessionKey,
@@ -861,18 +848,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           reusable,
           settled,
           rotating,
-        ).catch((error: unknown) => {
-          if (!(error instanceof MigrationError)) throw error
-          counts.migration ??= {
-            outcome: 'refused',
-            duration_ms: performance.now() - started,
-            error: `${error.name}: ${error.message}`,
-          }
-          journal.close()
-          layout = { gates: undefined, migrating: false }
-          journal = opened(layout)
-          return run(ctx, journal, session, layout, counts, arrived, undefined, settled)
-        })
+        )
         await recorded
         if (ctx.signal.aborted) {
           outcome = 'stopped'
@@ -915,12 +891,10 @@ export declare namespace create {
   }
 
   type Options = {
-    batchMs?: number
     cellMemoryBytes?: number
     cellYieldMs?: number
     codeMode?: boolean
     dispatch?: Gateway.Dispatch
-    durability?: Journal.Durability
     endpoint?: string
     eventCoalesceMs?: number
     fetch?: typeof fetch
@@ -1026,7 +1000,6 @@ export function isIdle(state: SessionState, options: isIdle.Options): boolean {
   return (
     waiting(state).length === 0 &&
     (batches === 0 ||
-      Journal.settled(state, { batches }) ||
       state.effects.get(settledKey(batches))?.status === 'completed' ||
       (((state.effects.get(sessionKey)?.output as Session | undefined)?.gates !== undefined ||
         Journal.base(state) !== undefined) &&
@@ -1440,15 +1413,14 @@ async function callTool(
   name: string,
   input: unknown,
   signal: AbortSignal,
-  options: { callId: string; gates: boolean },
+  options: { callId: string },
 ): Promise<unknown> {
   const { callId } = options
   const tool = tools.get(name)
   if (!tool) throw new Error(`no host tool is named ${name}`)
-  if (options.gates && tool.replay === 'safe')
-    return tool.execute(input, { ctx, progress: () => undefined, signal })
+  if (tool.replay === 'safe') return tool.execute(input, { ctx, progress: () => undefined, signal })
   try {
-    if (tool.replay !== 'safe') await journal.durable()
+    await journal.durable()
     return await ctx.effect(
       `tool:${callId}`,
       { name: `tool.${name}`, replay: tool.replay, input },
