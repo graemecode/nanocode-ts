@@ -32,6 +32,8 @@ export const defaultEventCoalesceMs = 50
 
 export const defaultRetainedTurns = 8
 
+export const defaultRotateEvents = 400
+
 export const effortCommand = /^\/effort\s+(\S+)\s*$/
 
 export const handChannel = /^[A-Za-z0-9_-]{16,64}$/

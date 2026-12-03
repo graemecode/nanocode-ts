@@ -214,16 +214,13 @@ export function create(options: create.Options) {
     provider: defaultSelection.provider,
     model: defaultSelection.model,
     thinking: defaultSelection.thinking,
-    ...(gateLog
-      ? {
-          gateLog: {
-            retainedTurns: gateLog.retainedTurns,
-            ...(gateLog.rotate
-              ? { rotate: { events: gateLog.rotate.events, sessions: () => agent.sessions } }
-              : {}),
-          },
-        }
-      : {}),
+    gateLog: {
+      retainedTurns: gateLog?.retainedTurns ?? Harness.defaultRetainedTurns,
+      rotate: {
+        events: gateLog?.rotate?.events ?? Harness.defaultRotateEvents,
+        sessions: () => agent.sessions,
+      },
+    },
     ...(replicas ? { replicas } : {}),
     ...(warmDriveMs ? { warmed: (id: string) => warming.get(id) } : {}),
   })
@@ -234,8 +231,7 @@ export function create(options: create.Options) {
     ...(directDriveMs ? { directDriveMs } : {}),
     ...(deadlineMarginMs ? { deadlineMarginMs } : {}),
   })
-  const rotating = gateLog?.rotate !== undefined
-  const head = async (id: string) => (rotating ? Harness.head(await getWorld(), id) : id)
+  const head = async (id: string) => Harness.head(await getWorld(), id)
   const sessions: typeof agent.sessions = {
     ...agent.sessions,
     inspect: async (id) => agent.sessions.inspect(await head(id)),
@@ -244,7 +240,7 @@ export function create(options: create.Options) {
         try {
           return await agent.sessions.send(run, ...rest)
         } catch (error) {
-          if (!rotating || (error as Error | undefined)?.name !== 'HookNotFoundError') throw error
+          if ((error as Error | undefined)?.name !== 'HookNotFoundError') throw error
           const next = await head(run)
           if (next === run) throw error
           run = next
