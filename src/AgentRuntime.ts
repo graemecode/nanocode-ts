@@ -1632,6 +1632,26 @@ async function create(
                   )[0]?.length
                 : 0
             if (held) {
+              const hasGates = (
+                await sql.transaction(
+                  'log',
+                  'migrate_clear_check',
+                  [["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mws_root'"]],
+                  'read',
+                )
+              )[0]
+              if (hasGates?.length) {
+                await sql.transaction(
+                  'log',
+                  'migrate_clear_gates',
+                  [
+                    ['DELETE FROM mws_gate'],
+                    ['DELETE FROM mws_root'],
+                    ['DELETE FROM mws_spill'],
+                  ],
+                  'write',
+                )
+              }
               const result = (await internal.send('migrate_one_log', {
                 scope: cold?.config?.scope ?? opening?.scope,
                 session_id: cold?.config?.session_id ?? opening?.session_id ?? '',

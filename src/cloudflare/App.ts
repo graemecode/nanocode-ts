@@ -2339,6 +2339,8 @@ ${input.request_id}`
           return ''
         }
       }
+      const gate = read('SELECT CAST(coalesce(max(id), 0) AS TEXT) AS value FROM mws_gate')
+      if (gate && gate !== '0') return gate
       return read(
         'WITH RECURSIVE scopes(scope) AS (SELECT min(scope) FROM nanocode_log UNION ALL SELECT (SELECT min(scope) FROM nanocode_log WHERE scope > scopes.scope) FROM scopes WHERE scopes.scope IS NOT NULL) SELECT coalesce(max((SELECT max(seq) FROM nanocode_log WHERE scope = scopes.scope)), 0) AS value FROM scopes',
       )
@@ -5151,7 +5153,6 @@ ${input.request_id}`
       if (!current) {
         current = AgentRuntime.instantiate(wasm, this.store, {
           gate_log: true,
-          log_restarts: pumpResets,
           log_retained_turns: options.retainedTurns,
           memory_budget:
             this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
