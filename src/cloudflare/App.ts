@@ -5020,6 +5020,7 @@ ${input.request_id}`
       let current = found.instance
       if (!current) {
         current = AgentRuntime.instantiate(wasm, this.store, {
+          gate_log: true,
           log_restarts: pumpResets,
           log_retained_turns: options.retainedTurns,
           memory_budget:
@@ -5029,6 +5030,7 @@ ${input.request_id}`
           blobs: this.blobs,
           published: (events, bytes) => this.published(scope, events, bytes),
           live: (events) => this.lived(scope, events),
+          resume: true,
           wake: () => this.eventHub.notify(),
           ...(this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX === undefined
             ? {}
