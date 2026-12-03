@@ -214,7 +214,6 @@ export function create(options: create.Options) {
       provider: defaultSelection.provider,
       model: defaultSelection.model,
       thinking: defaultSelection.thinking,
-      durability,
       ...(replicas ? { replicas } : {}),
       ...(warmDriveMs ? { warmed: (id: string) => warming.get(id) } : {}),
     }),
