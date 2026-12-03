@@ -208,6 +208,12 @@ impl Gates {
     }
 
     pub async fn open(&self, session_id: &str) -> Result<(), StoreError> {
+        if let Some(live) = crate::resume::take_resumed() {
+            self.log
+                .task_resumed(live, Vec::new(), Vec::new())
+                .await
+                .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
+        }
         let turns = GateLog::open(Arc::clone(&self.log), session_id).await?;
         self.turns
             .set(turns)

@@ -7,11 +7,11 @@ use std::{
 
 use nanocode::{
     backend::Prompt,
-    claude::durability::{Resumed, resumed, spliced},
+    claude::durability::{Resumed, resumed, spliced_session},
     gates::{
-        Policy, Tools, Window,
+        GateSession, Policy, Tools, Window,
         log::{
-            AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, Session, SqlGates,
+            AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, LiveContext, Session, SqlGates,
             ThinkingRetention,
         },
     },
@@ -199,15 +199,21 @@ enum Outcome {
 fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
     let store: Arc<dyn GateStore> =
         Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
+    let session = Session::new(request.session_id.clone());
+    let gates = ready(GateSession::read(store, session, policy))
+        .and_then(|result| result.map_err(|error| format!("{error:?}")))?;
+    let live = gates.live().map_err(|error| format!("{error:?}"))?.clone();
     let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
-    ready(spliced(
-        store,
-        Session::new(request.session_id.clone()),
-        policy,
+    let result = ready(spliced_session(
+        gates,
         names,
         &request.request_id,
         prompt,
-    ))?
+    ))??;
+    if matches!(result, Resumed::Rendered { .. }) {
+        RESUMED.with_borrow_mut(|cached| *cached = Some(live));
+    }
+    Ok(result)
 }
 
 #[inline(never)]
@@ -265,6 +271,11 @@ fn render(request: Request) -> Result<Outcome, String> {
 
 thread_local! {
     static OUTPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RESUMED: std::cell::RefCell<Option<LiveContext>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn take_resumed() -> Option<LiveContext> {
+    RESUMED.with_borrow_mut(|cached| cached.take())
 }
 
 #[unsafe(no_mangle)]
