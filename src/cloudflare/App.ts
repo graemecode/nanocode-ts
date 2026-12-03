@@ -876,7 +876,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     private readonly modelHeadsLive = new Map<string, number>()
     private readonly handoff: Handoff.Host | undefined
     private readonly wakers = new Set<() => void>()
-    private readonly begun = new Set<string>()
     private remoteCalls = 0
     private readonly timings = new Map<string, Timing.Timings>()
     private readonly turnTimings = new Map<string, TurnTiming>()
@@ -2275,7 +2274,6 @@ ${input.request_id}`
         this.driving.delete(scope)
         if (active) {
           this.blocked.delete(active)
-          this.begun.delete(active)
         }
         if (driven.retry) throw new Error('runtime recovery required')
         if (driven.finished) {
@@ -3153,7 +3151,7 @@ ${input.request_id}`
                     : modelBody(request)
                 const responding =
                   body instanceof Uint8Array && headable
-                    ? this.headed(scope, dispatch, body, signal, () => this.flush(scope, created))
+                    ? this.headed(scope, dispatch, body, signal)
                     : egress(this.env).fetch(
                         new Request('https://egress.internal/model', {
                           method: 'POST',
@@ -3181,7 +3179,6 @@ ${input.request_id}`
                 return response
               },
               finishing: (id) => {
-                this.begun.delete(id)
                 this.dropModelHeads(scope)
                 return this.finishing(id, created)
               },
@@ -4341,7 +4338,11 @@ ${input.request_id}`
     private async compile(live: boolean): Promise<void> {
       const servers = typeof options.mcp?.servers === 'function' ? [] : (options.mcp?.servers ?? [])
       const mcpStore = servers.length ? options.mcp?.store?.(this.env) : undefined
-      const runtime = await AgentRuntime.instantiate(wasm, this.store, { published: () => {} })
+      const runtime = await AgentRuntime.instantiate(wasm, this.store, {
+        gate_log: true,
+        log_retained_turns: options.retainedTurns,
+        published: () => {},
+      })
       try {
         await runtime.open(
           {
@@ -5110,14 +5111,12 @@ ${input.request_id}`
       dispatch: ModelDispatch,
       body: Uint8Array<ArrayBuffer>,
       signal: AbortSignal,
-      flush: () => Promise<void>,
     ): Promise<Response> {
       const header = headerJson(dispatch)
       if (this.handoff && dispatch.provider === 'claude') {
         this.dropModelHeads(scope)
         return this.handoff.dispatch({
           body,
-          flush,
           header,
           key: modelHeadKey(dispatch),
           scope,
@@ -5202,19 +5201,6 @@ ${input.request_id}`
       return Promise.race([work, this.awake()])
     }
 
-    private async flush(scope: string, runtime: AgentRuntime.AgentRuntime): Promise<void> {
-      const active = this.driving.get(scope)
-      if (
-        active !== undefined &&
-        !this.turnTimings.get(active)?.recovered &&
-        !this.begun.has(active)
-      ) {
-        this.begun.add(active)
-        return
-      }
-      await runtime.flush()
-    }
-
     private awake(): Promise<void> {
       return new Promise<void>((resolve) => this.wakers.add(resolve))
     }
@@ -5258,7 +5244,6 @@ ${input.request_id}`
         current = ready.then(() =>
           AgentRuntime.instantiate(wasm, this.store, {
             gate_log: true,
-            log_restarts: pumpResets,
             log_retained_turns: options.retainedTurns,
             memory_budget:
               this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined

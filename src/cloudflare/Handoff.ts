@@ -616,10 +616,8 @@ export function host(options: host.Options): Host {
       else signal.addEventListener('abort', () => settled(flight, 'dropped'), { once: true })
       let response: Response
       try {
-        if (flight.state.phase === 'recorded') {
-          await request.flush()
-          await send(flight)
-        } else if (due(flight) <= Date.now()) await resend(flight)
+        if (flight.state.phase === 'recorded') await send(flight)
+        else if (due(flight) <= Date.now()) await resend(flight)
         if (flight.state.phase === 'sent') options.idle()
         response = await flight.response
       } catch (error) {
@@ -708,7 +706,6 @@ export function host(options: host.Options): Host {
 export declare namespace host {
   type Dispatch = {
     body: Uint8Array<ArrayBuffer>
-    flush(): Promise<void>
     header: string
     key: string
     note?: string | undefined
