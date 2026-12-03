@@ -7,30 +7,34 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    bridge::{call_with, monotonic_ms},
+    bridge::{call_binary, call_with, encode_tag_u32, monotonic_ms, OpTag},
     remote,
 };
 
 thread_local! {
     static LIVE: Cell<bool> = const { Cell::new(true) };
     static PUBLISHED: Cell<bool> = const { Cell::new(true) };
+    static PAYLOADS: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn save() -> (bool, bool) {
-    let saved = (LIVE.get(), PUBLISHED.get());
+pub(crate) fn save() -> (bool, bool, bool) {
+    let saved = (LIVE.get(), PUBLISHED.get(), PAYLOADS.get());
     LIVE.set(true);
     PUBLISHED.set(true);
+    PAYLOADS.set(false);
     saved
 }
 
-pub(crate) fn restore(saved: (bool, bool)) {
+pub(crate) fn restore(saved: (bool, bool, bool)) {
     LIVE.set(saved.0);
     PUBLISHED.set(saved.1);
+    PAYLOADS.set(saved.2);
 }
 
-pub fn configure(live: bool, published: bool) {
+pub fn configure(live: bool, published: bool, payloads: bool) {
     LIVE.set(live);
     PUBLISHED.set(published);
+    PAYLOADS.set(payloads);
 }
 
 pub struct WorkerInbox {
@@ -67,14 +71,21 @@ pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
     if events.is_empty() || !PUBLISHED.get() {
         return Ok(());
     }
-    call_with(&Published {
-        op: "events",
-        events: &events,
-        bytes: events.iter().map(|event| event.event.get().len()).collect(),
-    })
-    .await
-    .map(drop)
-    .map_err(|error| error.to_string())
+    if PAYLOADS.get() {
+        call_with(&Published {
+            op: "events",
+            events: &events,
+            bytes: events.iter().map(|event| event.event.get().len()).collect(),
+        })
+        .await
+        .map(drop)
+        .map_err(|error| error.to_string())
+    } else {
+        call_binary(encode_tag_u32(OpTag::Events, events.len() as u32))
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Serialize)]
@@ -101,13 +112,20 @@ impl InboxHost for WorkerInbox {
             if events.is_empty() || !LIVE.get() {
                 return Ok(());
             }
-            call_with(&Live {
-                op: "live_events",
-                events: &events,
-            })
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string())
+            if PAYLOADS.get() {
+                call_with(&Live {
+                    op: "live_events",
+                    events: &events,
+                })
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+            } else {
+                call_binary(encode_tag_u32(OpTag::LiveEvents, events.len() as u32))
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            }
         })
     }
 

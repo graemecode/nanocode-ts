@@ -689,6 +689,8 @@ enum Command {
         #[serde(default)]
         published: Option<bool>,
         #[serde(default)]
+        published_payloads: bool,
+        #[serde(default)]
         restarts: Option<u64>,
         #[serde(default)]
         retain_finished: Option<usize>,
@@ -973,7 +975,7 @@ struct ObjectContext {
 
 struct Modules {
     branch: branch::Saved,
-    events: (bool, bool),
+    events: (bool, bool, bool),
     gates: gates::Saved,
     remote: remote::Saved,
     resume: crate::resume::Saved,
@@ -3062,6 +3064,7 @@ fn execute(command: Command) -> Executed {
             memory_budget,
             model_boundaries,
             published,
+            published_payloads,
             restarts,
             retain_finished,
             sole_writer,
@@ -3078,7 +3081,7 @@ fn execute(command: Command) -> Executed {
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
             store::configure_pg(gate_log && !gate_shard && !sole_writer);
-            events::configure(live.unwrap_or(true), published.unwrap_or(true));
+            events::configure(live.unwrap_or(true), published.unwrap_or(true), published_payloads);
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);
