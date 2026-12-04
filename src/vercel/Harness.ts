@@ -1229,7 +1229,7 @@ async function adopt(
     })()
     await journal.seed(transactions, {
       ...(rotated.session.gates ? { base: { gates: rotated.session.gates } } : {}),
-      ...(rotation.carry ? { carry: true } : {}),
+      ...(rotation.carry === false ? {} : { carry: true }),
     })
   }
 
