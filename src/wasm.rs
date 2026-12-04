@@ -2499,7 +2499,7 @@ async fn migrate_onelog(
     migrating: Migrating,
 ) -> Result<Value, String> {
     use nanocode::gates::{
-        CodexExtract, Extract, GateConfig, GateFacts, Messages, Policy, Window,
+        AntigravityExtract, CodexExtract, Extract, GateConfig, GateFacts, Messages, Policy, Window,
         log::{AtRisk, Codec, ThinkingRetention},
         migrate,
     };
@@ -2536,6 +2536,7 @@ async fn migrate_onelog(
         return Ok(json!({"migrated": false, "reason": "no facts"}));
     }
     let facts = match migrating.provider {
+        Provider::Antigravity => harnessed(facts, &["compacting", "settings"], None)?,
         Provider::Codex => harnessed(
             facts,
             &["template", "render"],
@@ -2635,11 +2636,9 @@ async fn migrate_onelog(
     };
     let extract = |names: Vec<String>| -> Result<Arc<dyn Extract>, String> {
         match migrating.provider {
+            Provider::Antigravity => Ok(Arc::new(AntigravityExtract::new(names))),
             Provider::Claude => Ok(Arc::new(Messages::new(names))),
             Provider::Codex => Ok(Arc::new(CodexExtract::new(false, names))),
-            _ => Err(format!(
-                "session {session_id} runs a model whose turn log has no gate log migration"
-            )),
         }
     };
     let result = match migrating.provider {

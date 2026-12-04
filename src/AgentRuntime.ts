@@ -257,6 +257,7 @@ async function create(
     opened: boolean
     queries: Map<number, string>
     cold: Cold | undefined
+    migrating: Promise<void> | undefined
     speculative: Speculative | undefined
     warming: Promise<void> | undefined
     opNames: Map<string, { queue: string; host: string }>
@@ -355,6 +356,7 @@ async function create(
     opened: false,
     queries: new Map<number, string>(),
     cold: undefined,
+    migrating: undefined,
     speculative: undefined,
     warming: undefined,
     opNames: new Map<string, { queue: string; host: string }>(),
@@ -1611,6 +1613,91 @@ async function create(
       state.counters.initializations++
     },
 
+    migrate(opening: {
+      scope: unknown
+      session_id: unknown
+      provider: unknown
+      placement: boolean
+      workspace: string | undefined
+    }): Promise<void> {
+      state.migrating ??= (async () => {
+        if (!(hostOptions.gate_log ?? true) || !sql.sole_writer) return
+        const checked = await sql.transaction(
+          'log',
+          'migrate_check',
+          [
+            ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
+            [
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'",
+            ],
+          ],
+          'read',
+        )
+        const held =
+          checked[0]?.length && !checked[1]?.length
+            ? (
+                await sql.transaction(
+                  'log',
+                  'migrate_rows',
+                  [['SELECT 1 FROM nanocode_log LIMIT 1']],
+                  'read',
+                )
+              )[0]?.length
+            : 0
+        if (!held) return
+
+        const gateExists = (
+          await sql.transaction(
+            'log',
+            'repair_check',
+            [["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate'"]],
+            'read',
+          )
+        )[0]?.length
+        const gateHeld = gateExists
+          ? (
+              await sql.transaction(
+                'log',
+                'repair_gate_rows',
+                [['SELECT 1 FROM mws_gate LIMIT 1']],
+                'read',
+              )
+            )[0]?.length
+          : 0
+        if (gateHeld) {
+          await sql.transaction(
+            'log',
+            'repair_backup',
+            [
+              ['CREATE TABLE IF NOT EXISTS mws_gate_bce3756 AS SELECT * FROM mws_gate WHERE 0'],
+              ['INSERT OR IGNORE INTO mws_gate_bce3756 SELECT * FROM mws_gate'],
+            ],
+            'write',
+          )
+          hostOptions.gate_log = false
+          await configure(internal, sql, hostOptions)
+          return
+        }
+
+        const result = (await internal.send('migrate_one_log', {
+          ...opening,
+          unfinished: hostOptions.log_migrate_unfinished === true,
+        })) as Record<string, unknown>
+        if (!result.verified) return
+
+        await sql.transaction(
+          'log',
+          'migrate_marker',
+          [
+            ['CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)'],
+            ["INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))"],
+          ],
+          'write',
+        )
+      })()
+      return state.migrating
+    },
+
     warm(opening?: {
       scope: string
       session_id: string
@@ -1622,107 +1709,14 @@ async function create(
         const cold = state.cold
         try {
           await configure(internal, sql, hostOptions)
-          if ((hostOptions.gate_log ?? true) && sql.sole_writer) {
-            const checked = await sql.transaction(
-              'log',
-              'migrate_check',
-              [
-                ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
-                [
-                  "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'",
-                ],
-              ],
-              'read',
-            )
-            const held =
-              checked[0]?.length && !checked[1]?.length
-                ? (
-                    await sql.transaction(
-                      'log',
-                      'migrate_rows',
-                      [['SELECT 1 FROM nanocode_log LIMIT 1']],
-                      'read',
-                    )
-                  )[0]?.length
-                : 0
-            if (held) {
-              // Repair: check for the split-brain case where nanocode_log has data AND
-              // mws_gate already has data from a bce3756-era gate_log session whose
-              // unscoped migration found "no facts". In this case skip migrate_one_log
-              // (which would PK-conflict with existing mws_gate rows) and preserve
-              // both datasets: the gate log keeps the bce3756-era turns, and
-              // nanocode_log rows are backed up to nanocode_log_repair.
-              const gateExists = (
-                await sql.transaction(
-                  'log',
-                  'repair_check',
-                  [
-                    ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate'"],
-                  ],
-                  'read',
-                )
-              )[0]?.length
-              const gateHeld = gateExists
-                ? (
-                    await sql.transaction(
-                      'log',
-                      'repair_gate_rows',
-                      [['SELECT 1 FROM mws_gate LIMIT 1']],
-                      'read',
-                    )
-                  )[0]?.length
-                : 0
-
-              if (gateHeld) {
-                // Split-brain: nanocode_log has unmigrated data AND mws_gate already
-                // has rows from a bce3756-era session whose unscoped migration found
-                // "no facts". The gate log holds only post-switch turns; opening from
-                // it alone would silently drop the pre-switch turns that exist only in
-                // nanocode_log. Back up the gate data for a later merge repair, then
-                // keep this session on the turn log so every turn stays in context.
-                await sql.transaction(
-                  'log',
-                  'repair_backup',
-                  [
-                    [
-                      'CREATE TABLE IF NOT EXISTS mws_gate_bce3756 AS SELECT * FROM mws_gate WHERE 0',
-                    ],
-                    ['INSERT OR IGNORE INTO mws_gate_bce3756 SELECT * FROM mws_gate'],
-                  ],
-                  'write',
-                )
-                // Reconfigure the WASM to open on the turn log instead of the gate log.
-                // No migrated marker is written — the turn log stays the source of truth.
-                hostOptions.gate_log = false
-                await configure(internal, sql, hostOptions)
-              } else {
-                // Normal migration: no existing gate data, safe to run migrate_one_log.
-                const result = (await internal.send('migrate_one_log', {
-                  scope: cold?.config?.scope ?? opening?.scope,
-                  session_id: cold?.config?.session_id ?? opening?.session_id ?? '',
-                  provider: cold?.config?.provider ?? opening?.provider,
-                  placement: opening?.placement ?? false,
-                  workspace: opening?.workspace,
-                  unfinished: hostOptions.log_migrate_unfinished === true,
-                })) as Record<string, unknown>
-                if (result.verified) {
-                  await sql.transaction(
-                    'log',
-                    'migrate_marker',
-                    [
-                      [
-                        'CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)',
-                      ],
-                      [
-                        "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))",
-                      ],
-                    ],
-                    'write',
-                  )
-                }
-              }
-            }
-          }
+          if (cold || opening)
+            await internal.migrate({
+              scope: cold?.config?.scope ?? opening?.scope,
+              session_id: cold?.config?.session_id ?? opening?.session_id ?? '',
+              provider: cold?.config?.provider ?? opening?.provider,
+              placement: opening?.placement ?? false,
+              workspace: opening?.workspace,
+            })
           if (cold) await internal.init(cold.config)
           state.cold = undefined
         } catch (error) {
@@ -2062,13 +2056,20 @@ async function create(
         }
         return
       }
-      await internal.warm({
+      const opening = {
         scope: config.scope,
         session_id: config.session_id,
         provider: init.provider,
         placement: init.hands || init.remote,
         workspace: init.workspace,
-      })
+      }
+      await internal.warm(opening)
+      try {
+        await internal.migrate(opening)
+      } catch (error) {
+        internal.fail(error)
+        throw error
+      }
       await internal.init(init)
     },
 

@@ -107,6 +107,7 @@ export function open(path: string, options: Options = {}): Host {
   let closed = false
   return {
     path,
+    sole_writer: true,
     ...(valueLimit === undefined ? {} : { value_limit: valueLimit }),
     transaction(_kind, _operation, statements, access = 'write') {
       if (closed) throw new Error('the SQLite database ' + path + ' is closed')
