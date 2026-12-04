@@ -8,7 +8,6 @@ const root = join(import.meta.dirname, '..')
 const { values } = parseArgs({
   options: {
     dist: { type: 'string', default: join(root, 'dist') },
-    layout: { type: 'string', default: 'log' },
     output: { type: 'string' },
     turns: { type: 'string' },
     workload: { type: 'string' },
@@ -20,9 +19,7 @@ if (variant === undefined) throw new Error('scripts/turns.json names no workload
 const workload = { ...config.workload, ...variant }
 const points = values.turns === undefined ? workload.turns : values.turns.split(',').map(Number)
 const name = values.workload ?? 'compacted'
-if (values.layout !== 'log' && values.layout !== 'gates')
-  throw new Error('--layout is log or gates, not ' + values.layout)
-const output = values.output ?? join(root, 'output', 'turns', values.layout, name)
+const output = values.output ?? join(root, 'output', 'turns', name)
 
 const { settleRounds, seed } = config.world
 
@@ -200,7 +197,6 @@ const counters = () => ({
   bytes_read: 0,
   rows_written: 0,
   bytes_written: 0,
-  snapshot_bytes: 0,
   storage_ms: 0,
   tables: {},
   queries: {},
@@ -260,9 +256,6 @@ function storage(file, meter) {
         into.rows += rowsWritten
         into.bytes += bytes
         into.statements++
-        if (table === 'nanocode_log')
-          for (const value of bindings)
-            if (typeof value === 'string' && value.startsWith('s')) now.snapshot_bytes += valueBytes(value)
       }
       return {
         one: () => rows[0],
@@ -316,9 +309,7 @@ function session() {
         Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
         {
           blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
-          gate_log: values.layout === 'gates' ? true : undefined,
           live() {},
-          log_restarts: workload.logRestarts,
           log_retained_turns: workload.retainedTurns,
           memory_budget: Sql.valueLimitBytes,
           published() {},
@@ -389,14 +380,7 @@ function stored(database) {
     }
     sizes[name] = { rows, bytes }
   }
-  const log = tables.includes('nanocode_log')
-    ? database
-        .prepare(
-          "SELECT scope, (SELECT length(CAST(body AS BLOB)) FROM nanocode_log s WHERE s.scope = l.scope AND substr(s.body, 1, 1) = 's' ORDER BY seq DESC LIMIT 1) AS head, (SELECT count(*) FROM nanocode_log t WHERE t.scope = l.scope AND t.seq > coalesce((SELECT max(seq) FROM nanocode_log s WHERE s.scope = l.scope AND substr(s.body, 1, 1) = 's'), -1)) AS tail, count(*) AS rows FROM nanocode_log l GROUP BY scope",
-        )
-        .all()
-    : []
-  return { log, sizes }
+  return { sizes }
 }
 
 const sum = (entries, key) => entries.reduce((total, entry) => total + entry[key], 0)
@@ -459,14 +443,12 @@ for (const turns of points) {
   const shape = shapes[turns]
   const line = {
     backend: 'durable_objects',
-    layout: values.layout,
     workload: name,
     turns,
     window: [turns / 2, turns],
     write_statements_per_turn: mean('statements'),
     rows_written_per_turn: mean('rows_written'),
     bytes_written_per_turn: mean('bytes_written'),
-    snapshot_bytes_per_turn: mean('snapshot_bytes'),
     storage_ms_per_turn: mean('storage_ms'),
     rows_read_per_turn: mean('rows_read'),
     open_statements: cold.open.statements,
@@ -487,10 +469,7 @@ for (const turns of points) {
       .filter((entry) => entry[1].rows > 0)
       .sort((left, right) => right[1].bytes - left[1].bytes)
       .slice(0, workload.readsShown),
-    head_bytes: Math.max(0, ...shape.log.map((entry) => entry.head ?? 0)),
-    tail_rows: Math.max(0, ...shape.log.map((entry) => entry.tail)),
     stored: shape.sizes,
-    log_scopes: shape.log,
     written_tables: window.reduce((tables, entry) => {
       for (const [name, into] of Object.entries(entry.tables)) {
         const total = (tables[name] ??= { rows: 0, bytes: 0, statements: 0 })

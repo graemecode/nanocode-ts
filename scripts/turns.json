@@ -30,7 +30,6 @@
     "idleMs": 3600000,
     "keys": 20,
     "literalChars": 8000,
-    "logRestarts": 4,
     "lookupValue": 1,
     "lookups": 3,
     "model": "claude-sonnet-4-6",

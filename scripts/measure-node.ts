@@ -285,7 +285,6 @@ async function scenario(provider) {
   await first.runtime.dispose()
   first.store.db.close()
   const restored = await open(provider, path, sessionId)
-  const replayed = await restored.runtime.page(SCOPE, 0, 1000)
   const restoredTurn = await turn(restored, 'turn-3')
   const last = requests.at(-1)
   if (
@@ -294,12 +293,10 @@ async function scenario(provider) {
       .every((request) => request.credential_free && request.tools.join() === 'exec,wait')
   )
     throw new Error(`${provider} requests offered tools other than exec and wait`)
-  if (replayed.events.length < firstEvents)
-    throw new Error(`${provider} lost logged events across instances`)
   if (last.messages <= requests[firstRequests].messages)
     throw new Error(`${provider} did not replay its history after reopening`)
   const inputs = new Map()
-  for (const { event } of replayed.events) {
+  for (const { event } of first.events) {
     if (event.event?.type !== 'tool.input.delta') continue
     const { call_id, tool, text } = event.event.payload
     if (tool !== 'exec') throw new Error(`${provider} streamed input for ${tool}`)
@@ -324,7 +321,7 @@ async function scenario(provider) {
     restored_turn_ms: restoredTurn,
     model_requests: requests.filter((request) => request.provider === provider).length,
     host_tool_calls: toolCalls.filter((call) => call.provider === provider).length,
-    logged_events: replayed.events.length,
+    published_events: firstEvents,
     streamed_tool_inputs: inputs.size,
     store_calls: first.store.counts.store + restored.store.counts.store,
     log_calls: first.store.counts.log + restored.store.counts.log,

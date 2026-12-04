@@ -163,10 +163,6 @@ async function instance(module, provider, path, sessionId) {
   let started = performance.now()
   const runtime = await AgentRuntime.instantiate(module, store.sql, { published: () => {} })
   marks.instantiate_ms = performance.now() - started
-  started = performance.now()
-  await runtime.pending(SCOPE)
-  marks.reader_ms = performance.now() - started
-  const readerOperations = store.operations.length
   let dispatched
   started = performance.now()
   await runtime.open(
@@ -187,7 +183,7 @@ async function instance(module, provider, path, sessionId) {
     },
   )
   marks.open_ms = performance.now() - started
-  marks.open_operations = store.operations.slice(readerOperations)
+  marks.open_operations = store.operations.slice()
   return {
     runtime,
     store,
@@ -273,7 +269,7 @@ async function prepare(provider, history) {
   await session.runtime.dispose()
   const size = session.store.db
     .prepare(
-      'SELECT COALESCE(SUM(LENGTH(body)), 0) AS records, COUNT(*) AS count, COALESCE(MAX(LENGTH(body)), 0) AS head FROM nanocode_log',
+      'SELECT COALESCE(SUM(LENGTH(body) + COALESCE(LENGTH(chunks), 0)), 0) AS records, COUNT(*) AS count, COALESCE(MAX(LENGTH(body)), 0) AS head FROM mws_gate',
     )
     .get()
   session.store.db.close()
@@ -336,14 +332,12 @@ if (values.child) {
       Object.entries({
         compile_ms: (entry) => entry.compile_ms,
         cold_instantiate_ms: (entry) => entry.cold.instantiate_ms,
-        cold_reader_ms: (entry) => entry.cold.reader_ms,
         cold_open_ms: (entry) => entry.cold.open_ms,
         cold_dispatch_ms: (entry) => entry.cold.turn.dispatch_ms,
         cold_turn_ms: (entry) => entry.cold.turn.turn_ms,
         warm_dispatch_ms: (entry) => entry.cold.warm_turn.dispatch_ms,
         warm_turn_ms: (entry) => entry.cold.warm_turn.turn_ms,
         compiled_instantiate_ms: (entry) => entry.compiled.instantiate_ms,
-        compiled_reader_ms: (entry) => entry.compiled.reader_ms,
         compiled_open_ms: (entry) => entry.compiled.open_ms,
         compiled_dispatch_ms: (entry) => entry.compiled.turn.dispatch_ms,
         compiled_turn_ms: (entry) => entry.compiled.turn.turn_ms,

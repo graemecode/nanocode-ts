@@ -211,7 +211,6 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
     gate_log: true,
     gate_shard: GateStore.shardHost(options.store),
     live: options.live ?? (() => {}),
-    log_restarts: options.restarts ?? 4,
     log_retained_turns: options.retainedTurns,
     memory_budget: memoryBudget,
     published: options.published ?? (() => {}),
@@ -275,7 +274,6 @@ export declare namespace runTurn {
     provider?: Contracts.ModelProvider | undefined
     published?: Contracts.HostOptions['published'] | undefined
     requestId: string
-    restarts?: number | undefined
     resume?: boolean | undefined
     retainedTurns?: number | undefined
     scope: string
@@ -562,7 +560,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             gate_log: true,
             gate_shard: GateStore.shardHost(store),
             live: (events) => ref.live?.(events),
-            log_restarts: 4,
             log_retained_turns: options.retainedTurns,
             memory_budget: memoryBudget,
             published: (events, bytes) => ref.published?.(events, bytes),

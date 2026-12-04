@@ -556,7 +556,6 @@ export type HostOptions = {
   log_at_risk?: number
   log_migrate_unfinished?: boolean
   log_model_boundaries?: boolean
-  log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number
   live?(events: LoggedEvent[]): void

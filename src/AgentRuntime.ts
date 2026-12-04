@@ -2541,7 +2541,6 @@ async function configure(
     options.log_model_boundaries !== undefined ||
     options.gate_shard !== undefined ||
     options.live === undefined ||
-    options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
     options.memory_budget !== undefined ||
     options.published === undefined ||
@@ -2560,7 +2559,6 @@ async function configure(
       memory_budget: options.memory_budget,
       model_boundaries: options.log_model_boundaries,
       published: options.published !== undefined,
-      restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,
       sole_writer: sql.sole_writer,
       value_limit: sql.value_limit,
