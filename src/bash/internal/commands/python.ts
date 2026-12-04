@@ -613,7 +613,8 @@ async function executeRust(
       return files.stat(resolved)?.kind === 'file'
     }
     for (const dir of (child.env.PATH ?? '/usr/local/bin:/usr/bin:/bin').split(':')) {
-      if (dir && files.stat((dir.endsWith('/') ? dir : dir + '/') + target)?.kind === 'file') return true
+      if (dir && files.stat((dir.endsWith('/') ? dir : dir + '/') + target)?.kind === 'file')
+        return true
     }
     return false
   }
@@ -717,7 +718,8 @@ async function executeRust(
     replaced = before !== undefined
     journal.rollback(mark)
     const name = program(child.argv[0] ?? '')
-    if (shellScript(child.argv) === undefined && !host!.has(name) && !hasExec(child)) return 'ENOENT'
+    if (shellScript(child.argv) === undefined && !host!.has(name) && !hasExec(child))
+      return 'ENOENT'
     if (journal.overflowed()) return 'ENOMEM'
     pending = {
       at,
@@ -1006,23 +1008,45 @@ async function importsAny(
 }
 
 const skipped = new Set(['.git', 'node_modules'])
+const skippedRoot = new Set(['dev', 'proc', 'sys'])
 
 async function gather(
   ctx: CommandContext,
   cap: number,
-): Promise<{ files: Map<string, Uint8Array>; left: number }> {
+  stdin: string,
+): Promise<{
+  dirs: Set<string>
+  files: Map<string, Uint8Array>
+  left: number
+  links: Map<string, string>
+  modes: Record<string, number>
+}> {
+  const dirs = new Set<string>()
   const files = new Map<string, Uint8Array>()
+  const links = new Map<string, string>()
+  const modes: Record<string, number> = {}
   const seen = new Set<string>()
   let bytes = 0
   let left = 0
-  const visit = async (path: string): Promise<void> => {
+  const visit = async (rawPath: string): Promise<void> => {
+    const path = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
     if (seen.has(path)) return
     seen.add(path)
     const stat = await (ctx.fs.lstat ? ctx.fs.lstat(path) : ctx.fs.stat(path)).catch(() => null)
     if (!stat) return
+    if (stat.kind === 'symlink') {
+      const target = stat.target ?? (await ctx.fs.readlink?.(path).catch(() => null))
+      if (target) links.set(path, target)
+      return
+    }
     if (stat.kind === 'directory') {
+      if (path !== '/') dirs.add(path)
       const names = await ctx.fs.list(path).catch(() => [] as string[])
-      for (const name of names.sort()) if (!skipped.has(name)) await visit(join(path, name))
+      for (const name of names.sort()) {
+        if (skipped.has(name)) continue
+        if (path === '/' && skippedRoot.has(name)) continue
+        await visit(join(path, name))
+      }
       return
     }
     if (stat.kind !== 'file') return
@@ -1035,15 +1059,17 @@ async function gather(
     if (!data) return
     files.set(path, data)
     bytes += data.length
+    if (stat.mode !== undefined) modes[path] = stat.mode & 0o777
   }
-  const sources = [...ctx.args]
+  const sources = [...ctx.args, ...(stdin ? [stdin] : [])]
   for (const arg of ctx.args)
     if (!arg.startsWith('-') && arg !== '/') {
       const path = ctx.resolve(arg)
       const stat = await ctx.fs.stat(path).catch(() => null)
-      if (stat?.kind !== 'file') continue
+      if (!stat) continue
       await visit(path)
-      if (path.endsWith('.py')) sources.push((await readText(ctx.fs, path)) ?? '')
+      if (stat.kind === 'file' && path.endsWith('.py'))
+        sources.push((await readText(ctx.fs, path)) ?? '')
     }
   for (const source of sources)
     for (const match of source.matchAll(/["'](\/[^"'\n*?]+)["']/g))
@@ -1051,7 +1077,8 @@ async function gather(
         await visit(match[1]!.replace(/\/+$/, ''))
   if (ctx.cwd !== '/') await visit(ctx.cwd)
   await visit(sitePackages)
-  return { files, left }
+  await visit('/')
+  return { dirs, files, left, links, modes }
 }
 
 async function runSci(
@@ -1071,7 +1098,7 @@ async function runSci(
     return status === 'sci' ? 127 : status
   }
   const cap = sci.sendBytes ?? ctx.limits.maxMemoryBytes
-  const { files, left } = await gather(ctx, cap)
+  const { dirs, files, left, links, modes } = await gather(ctx, cap, run.stdin)
   if (left) {
     ctx.stderr.write(
       'python3: the scientific interpreter was not dispatched: ' +
@@ -1088,9 +1115,12 @@ async function runSci(
       {
         argv: ctx.args,
         cwd: ctx.cwd,
+        ...(dirs.size ? { dirs: [...dirs].sort() } : {}),
         env: { ...ctx.env, PWD: ctx.cwd },
         files: [...files],
+        ...(links.size ? { links: [...links] } : {}),
         memory: ctx.limits.maxMemoryBytes,
+        ...(Object.keys(modes).length ? { modes } : {}),
         stdin: encode(run.stdin),
         timeMs: ctx.limits.timeoutMs,
       },
@@ -1109,10 +1139,21 @@ async function runSci(
     await erase(ctx.fs, path).catch((error) => {
       if (!(error instanceof FsError)) throw error
     })
+  for (const dir of result.dirs ?? []) {
+    await mkdirs(ctx.fs, dir)
+  }
   for (const [path, data] of result.files) {
     await breathe()
     await mkdirs(ctx.fs, parentOf(path))
     await ctx.fs.write(path, data)
+  }
+  for (const [path, target] of result.links ?? []) {
+    await mkdirs(ctx.fs, parentOf(path))
+    await ctx.fs.remove(path).catch(() => {})
+    await ctx.fs.symlink?.(target, path)
+  }
+  for (const [path, mode] of Object.entries(result.modes ?? {})) {
+    await ctx.fs.chmod?.(path, mode & 0o777)
   }
   ctx.stdout.write(result.stdout)
   ctx.stderr.write(result.stderr)

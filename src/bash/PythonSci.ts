@@ -2,9 +2,12 @@
 import * as Bash from './Bash.ts'
 import type { SyncFileSystem } from './FileSystem.ts'
 import * as MemoryFileSystem from './MemoryFileSystem.ts'
+import * as Node from './Node.ts'
 import type { Data, Sci, SciRequest, SciResult } from './Python.ts'
 
 type Fetcher = { fetch(input: string, init?: RequestInit): Promise<Response> }
+
+const safeGlobalFetch: typeof fetch = (input, init) => globalThis.fetch(input, init)
 
 export function pack(
   header: object,
@@ -81,12 +84,41 @@ function quote(word: string): string {
   return /^[\w@%+=:,./-]+$/.test(word) ? word : "'" + word.replaceAll("'", "'\\''") + "'"
 }
 
-function walk(fs: SyncFileSystem, dir: string, into: Map<string, Uint8Array>) {
+function mkdirpSync(fs: SyncFileSystem, dir: string) {
+  const parts = dir.split('/').filter(Boolean)
+  for (let i = 1; i <= parts.length; i++) {
+    const cur = '/' + parts.slice(0, i).join('/')
+    if (!fs.stat(cur)) fs.mkdir(cur)
+  }
+}
+
+function parentDir(path: string): string {
+  const slash = path.lastIndexOf('/')
+  return slash <= 0 ? '/' : path.slice(0, slash)
+}
+
+function walk(
+  fs: SyncFileSystem,
+  dir: string,
+  files: Map<string, Uint8Array>,
+  dirs: Set<string>,
+  modes: Map<string, number>,
+  links: Map<string, string>,
+) {
   for (const name of fs.list(dir)) {
     const path = (dir === '/' ? '' : dir) + '/' + name
-    const stat = fs.stat(path)
-    if (stat?.kind === 'directory') walk(fs, path, into)
-    else if (stat) into.set(path, fs.read(path))
+    const stat = fs.lstat ? fs.lstat(path) : fs.stat(path)
+    if (!stat) continue
+    if (stat.kind === 'directory') {
+      dirs.add(path)
+      walk(fs, path, files, dirs, modes, links)
+    } else if (stat.kind === 'symlink') {
+      const target = stat.target ?? fs.readlink?.(path)
+      if (target) links.set(path, target)
+    } else {
+      files.set(path, fs.read(path))
+      if (stat.mode !== undefined) modes.set(path, stat.mode & 0o777)
+    }
   }
 }
 
@@ -101,21 +133,37 @@ export async function run(
   options: { module: WebAssembly.Module | (() => Promise<WebAssembly.Module>); data: Data },
   signal?: AbortSignal,
 ): Promise<SciResult> {
-  const memory = MemoryFileSystem.create()
+  const memory = MemoryFileSystem.create({
+    maxFileBytes: Math.max(request.memory || 0, 64 * 1024 * 1024),
+  })
   const fs = memory.sync!
   const given = new Map(request.files)
+  const givenDirs = new Set(request.dirs ?? [])
+  const givenModes = new Map<string, number>(Object.entries(request.modes ?? {}))
+  const givenLinks = new Map<string, string>(request.links ?? [])
+  if (request.cwd && request.cwd !== '/') mkdirpSync(fs, request.cwd)
+  for (const dir of request.dirs ?? []) {
+    if (dir && dir !== '/') mkdirpSync(fs, dir)
+  }
   for (const [path, bytes] of request.files) {
-    const parts = path.split('/').filter(Boolean)
-    for (let i = 1; i < parts.length; i++) {
-      const dir = '/' + parts.slice(0, i).join('/')
-      if (!fs.stat(dir)) fs.mkdir(dir)
-    }
+    mkdirpSync(fs, parentDir(path))
     fs.write(path, bytes)
+    const mode = request.modes?.[path]
+    if (mode !== undefined) fs.chmod?.(path, mode & 0o777)
+  }
+  for (const [path, target] of request.links ?? []) {
+    mkdirpSync(fs, parentDir(path))
+    try {
+      if (fs.lstat?.(path)) fs.remove(path)
+    } catch {}
+    fs.symlink?.(target, path)
   }
   const shell = await Bash.create({
+    commands: Node.commands({ fetch: safeGlobalFetch }),
     fs: memory,
     cwd: request.cwd,
     env: request.env,
+    fetch: safeGlobalFetch,
     limits: { timeoutMs: request.timeMs, maxMemoryBytes: request.memory },
     python: { module: options.module, data: options.data },
   })
@@ -126,20 +174,39 @@ export async function run(
     timeoutMs: request.timeMs,
     ...(signal ? { signal } : {}),
   })
-  const after = new Map<string, Uint8Array>()
-  walk(fs, '/', after)
+  const afterFiles = new Map<string, Uint8Array>()
+  const afterDirs = new Set<string>()
+  const afterModes = new Map<string, number>()
+  const afterLinks = new Map<string, string>()
+  walk(fs, '/', afterFiles, afterDirs, afterModes, afterLinks)
   const files: [string, Uint8Array][] = []
-  for (const [path, bytes] of after) {
+  const modes: Record<string, number> = {}
+  for (const [path, bytes] of afterFiles) {
     const before = given.get(path)
-    if (!before || !same(before, bytes)) files.push([path, bytes])
+    const changed = !before || !same(before, bytes)
+    if (changed) files.push([path, bytes])
+    const mode = afterModes.get(path)
+    if (mode !== undefined && (changed || givenModes.get(path) !== mode)) modes[path] = mode
   }
+  const dirs = [...afterDirs].filter((dir) => !givenDirs.has(dir)).sort()
+  const links: [string, string][] = []
+  for (const [path, target] of afterLinks) {
+    if (givenLinks.get(path) !== target) links.push([path, target])
+  }
+  const deleted = [
+    ...[...given.keys()].filter((path) => !afterFiles.has(path) && !afterLinks.has(path)),
+    ...[...givenLinks.keys()].filter((path) => !afterLinks.has(path) && !afterFiles.has(path)),
+  ]
   return {
     kind: 'exited',
     status: result.exitCode,
     stdout: result.stdout,
     stderr: result.stderr,
+    ...(dirs.length ? { dirs } : {}),
     files,
-    deleted: [...given.keys()].filter((path) => !after.has(path)),
+    ...(links.length ? { links } : {}),
+    ...(Object.keys(modes).length ? { modes } : {}),
+    deleted,
   }
 }
 

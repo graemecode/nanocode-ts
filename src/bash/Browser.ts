@@ -1534,7 +1534,10 @@ export function createPlaywright(options: BrowserOptions = {}) {
         console: consoleObj,
         devicePixelRatio: 1,
         document: documentObj,
-        fetch: options.fetch ?? fetch,
+        fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+          const fn = options.fetch
+          return !fn || fn === globalThis.fetch ? globalThis.fetch(input, init) : fn(input, init)
+        },
         getComputedStyle: (wrapped: { __node?: VirtualNode }) => {
           const styles = computeStyles(doc)
           const st = wrapped?.__node ? (styles.get(wrapped.__node) ?? {}) : {}
@@ -1943,7 +1946,11 @@ export function createPlaywright(options: BrowserOptions = {}) {
         await runDocumentScripts()
         return { ok: () => true, status: () => 200, text: async () => html, url: () => url }
       }
-      const fetcher = options.fetch ?? fetch
+      const rawFetcher = options.fetch
+      const fetcher: typeof fetch = (input, init) =>
+        !rawFetcher || rawFetcher === globalThis.fetch
+          ? globalThis.fetch(input, init)
+          : rawFetcher(input, init)
       const resp = await fetcher(url)
       const html = await resp.text()
       doc = parseHtml(html)
@@ -2271,7 +2278,11 @@ export function createPlaywright(options: BrowserOptions = {}) {
     newContext: async (
       opts: { baseURL?: string; extraHTTPHeaders?: Record<string, string> } = {},
     ) => {
-      const fetcher = options.fetch ?? fetch
+      const rawFetcher = options.fetch
+      const fetcher: typeof fetch = (input, init) =>
+        !rawFetcher || rawFetcher === globalThis.fetch
+          ? globalThis.fetch(input, init)
+          : rawFetcher(input, init)
       const send = async (
         method: string,
         url: string,
