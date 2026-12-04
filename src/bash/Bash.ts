@@ -160,6 +160,11 @@ export async function create(options: create.Options = {}): Promise<Bash> {
   const fs = options.fs ?? MemoryFileSystem.create({ files: options.files })
   const cwd = FileSystem.resolvePath('/', options.cwd ?? '/home/user')
   const machine = options.machine && new Set(options.machine.commands)
+  const rawFetch = options.fetch
+  const safeFetch: typeof fetch | undefined = rawFetch
+    ? (input, init) =>
+        rawFetch === globalThis.fetch ? globalThis.fetch(input, init) : rawFetch(input, init)
+    : undefined
   const env = machine
     ? { ...options.env }
     : {
@@ -237,7 +242,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
         commands,
         cwd: request.cwd,
         env: request.env,
-        fetch: options.fetch,
+        fetch: safeFetch,
         fs: request.fs,
         identity: Psh.identity(request.env),
         kept: undefined,
@@ -273,7 +278,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       {
         fs: request.fs,
         commands,
-        fetch: options.fetch,
+        fetch: safeFetch,
         fallback: options.fallback || machine !== undefined,
         limits,
         ...(machine ? { machine } : {}),
@@ -397,7 +402,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
         {
           fs: budgeted(fs, limits.maxFileOperations, budget),
           commands,
-          fetch: options.fetch,
+          fetch: safeFetch,
           fallback: options.fallback || machine !== undefined,
           limits: { ...limits, timeoutMs },
           ...(machine ? { machine } : {}),
@@ -535,7 +540,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
           commands,
           cwd: request.directory,
           env: { ...env, ...request.execOptions.env, PWD: request.directory },
-          fetch: options.fetch,
+          fetch: safeFetch,
           fs,
           kept: undefined,
           identity: Psh.identity(env),

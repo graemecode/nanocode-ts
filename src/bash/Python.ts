@@ -48,9 +48,12 @@ export type Sci = (
 export type SciRequest = {
   argv: readonly string[]
   cwd: string
+  dirs?: readonly string[]
   env: Record<string, string>
   files: [path: string, bytes: Uint8Array][]
+  links?: readonly [path: string, target: string][]
   memory: number
+  modes?: Record<string, number>
   stdin: Uint8Array
   timeMs: number
 }
@@ -61,6 +64,9 @@ export type SciResult = {
   stdout: string
   stderr: string
   // The files the run created or changed, and the paths it deleted, which python3 applies to the workspace.
+  dirs?: string[]
   files: [path: string, bytes: Uint8Array][]
+  links?: [path: string, target: string][]
+  modes?: Record<string, number>
   deleted?: string[]
 }

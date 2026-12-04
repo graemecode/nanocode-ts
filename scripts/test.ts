@@ -88,6 +88,7 @@ try {
         ...process.argv.slice(2),
         'test/antigravity-session.test.ts',
         'test/bash-jq.test.ts',
+        'test/python-sci-remote.test.ts',
         'test/board*.test.ts',
         'test/cloudflare-bundle.test.ts',
         'test/cloudflare-sql-limit.test.ts',

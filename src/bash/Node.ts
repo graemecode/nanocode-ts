@@ -664,7 +664,11 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
   const virtualServers = new Map<number, { host: string; handler: VirtualHandler }>()
   let nextPort = 18080
 
-  const baseFetch = options.fetch ?? ctx.fetch ?? fetch
+  const rawBaseFetch = options.fetch ?? ctx.fetch
+  const baseFetch: typeof fetch = (input, init) =>
+    !rawBaseFetch || rawBaseFetch === globalThis.fetch
+      ? globalThis.fetch(input, init)
+      : rawBaseFetch(input, init)
 
   const routedFetch: typeof fetch = async (input, init) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
