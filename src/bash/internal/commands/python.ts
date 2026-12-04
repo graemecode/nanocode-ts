@@ -1007,7 +1007,7 @@ async function importsAny(
   return importing(source ?? '', modules)
 }
 
-const skipped = new Set(['.git', 'node_modules'])
+const skipped = new Set(['node_modules'])
 const skippedRoot = new Set(['dev', 'proc', 'sys'])
 
 async function gather(
