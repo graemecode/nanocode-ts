@@ -25,6 +25,7 @@ import * as Files from '../internal/Files.ts'
 import * as HandStreams from './Hands.ts'
 import * as Attachments from './internal/Attachments.ts'
 import * as Egress from './internal/Egress.ts'
+import * as LocalWorld from './internal/LocalWorld.ts'
 
 export const cancelText = '\u0000nanocode:cancel'
 
@@ -288,6 +289,7 @@ function pinSpecVersion(): void {
 
 export function create(options: create.Options = {}): create.ReturnType {
   pinSpecVersion()
+  LocalWorld.prepare()
   const tools = new Map((options.tools ?? []).map((tool) => [tool.name, tool]))
   const definitions = [...tools.values()].map((tool) => ({
     name: tool.name,
