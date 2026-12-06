@@ -153,7 +153,7 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
   )
 
   // Seeded SessionOptions.config thinking propagation across providers, levels, root & child
-  const providers: readonly Contracts.ModelProvider[] = ['codex', 'claude', 'antigravity']
+  const providers: readonly Contracts.ModelProvider[] = ['codex', 'claude', 'antigravity', 'pi']
   const thinkings: readonly (Contracts.Thinking | undefined)[] = [
     undefined,
     'none',

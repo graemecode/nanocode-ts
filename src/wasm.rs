@@ -85,6 +85,8 @@ enum Provider {
     Claude,
     #[cfg(feature = "full")]
     Codex,
+    #[cfg(feature = "full")]
+    Pi,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -232,6 +234,8 @@ impl Provider {
             Self::Claude => ModelSelection::Claude(ClaudeModel::Opus55),
             #[cfg(feature = "full")]
             Self::Codex => ModelSelection::Codex(Model::Sol),
+            #[cfg(feature = "full")]
+            Self::Pi => nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL),
         }
     }
 
@@ -248,6 +252,8 @@ impl Provider {
                 .parse::<Model>()
                 .map(ModelSelection::Codex)
                 .map_err(|error| format!("model {model}: {error}"))?,
+            #[cfg(feature = "full")]
+            Self::Pi => nanocode::pi::PiHarness::selection(model),
         };
         selection
             .validate()
@@ -290,7 +296,7 @@ struct Hedge {
     window: Option<NonZeroUsize>,
 }
 
-type Endpoints = (Option<Endpoint>, Option<Endpoint>, Option<Endpoint>);
+type Endpoints = (Option<Endpoint>, Option<Endpoint>, Option<Endpoint>, Option<Endpoint>);
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -638,11 +644,13 @@ impl Configuration {
             Provider::Codex if codex.is_some() => {
                 Err("providers.codex names the session's own provider, which the top-level fields configure".into())
             }
-            Provider::Claude => Ok((Some(root), codex, None)),
+            Provider::Claude => Ok((Some(root), codex, None, None)),
             #[cfg(feature = "full")]
-            Provider::Codex => Ok((claude, Some(root), None)),
+            Provider::Codex => Ok((claude, Some(root), None, None)),
             #[cfg(feature = "full")]
-            Provider::Antigravity => Ok((claude, codex, Some(root))),
+            Provider::Antigravity => Ok((claude, codex, Some(root), None)),
+            #[cfg(feature = "full")]
+            Provider::Pi => Ok((claude, codex, None, Some(root))),
         }
     }
 }
@@ -878,7 +886,7 @@ impl WorkspaceToolSelection {
             #[cfg(feature = "full")]
             (Self::Providers { codex, .. }, Provider::Codex) => *codex,
             #[cfg(feature = "full")]
-            (Self::Providers { .. }, Provider::Antigravity) => None,
+            (Self::Providers { .. }, Provider::Antigravity | Provider::Pi) => None,
         }
     }
 }
@@ -909,7 +917,7 @@ impl WebSearch {
             #[cfg(feature = "full")]
             (Self::Providers { codex, .. }, Provider::Codex) => *codex,
             #[cfg(feature = "full")]
-            (Self::Providers { .. }, Provider::Antigravity) => true,
+            (Self::Providers { .. }, Provider::Antigravity | Provider::Pi) => true,
         }
     }
 }
@@ -1375,6 +1383,12 @@ fn build_workspace_tools(
             Arc::new(workspace::HostShell),
         ),
         #[cfg(feature = "full")]
+        (WorkspaceTools::All, Provider::Pi) => nanocode::pi::host_tools(
+            root.into(),
+            Arc::new(workspace::HostFiles),
+            Arc::new(workspace::HostShell),
+        ),
+        #[cfg(feature = "full")]
         (WorkspaceTools::All, Provider::Antigravity) => nanocode::antigravity::host_tools(
             root.into(),
             std::path::Path::new(root)
@@ -1566,9 +1580,9 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
     }
     let environment = resolve(environment)?;
-    let (claude, codex, antigravity) = config.endpoints().map_err(configuration)?;
+    let (claude, codex, antigravity, pi_endpoint) = config.endpoints().map_err(configuration)?;
     #[cfg(not(feature = "full"))]
-    if codex.is_some() || antigravity.is_some() || code_mode {
+    if codex.is_some() || antigravity.is_some() || pi_endpoint.is_some() || code_mode {
         return Err(configuration(
             "this module runs Claude sessions without Code Mode cells: leave providers.codex unset and code_mode unset or false",
         ));
@@ -1673,7 +1687,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         Some(endpoint) => {
             let default = match config.provider {
                 Provider::Codex => model.as_codex(),
-                Provider::Claude | Provider::Antigravity => Some(Model::Sol),
+                Provider::Claude | Provider::Antigravity | Provider::Pi => Some(Model::Sol),
             };
             let Some(default) = default else {
                 return Err(configuration(format!("{model} is not a Codex model")));
@@ -1768,7 +1782,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             #[cfg(feature = "full")]
             Provider::Codex => host_search[1] || codex_hosted_search,
             #[cfg(feature = "full")]
-            Provider::Antigravity => true,
+            Provider::Antigravity | Provider::Pi => true,
         };
         if !web_search.enabled(family) || replaced {
             return None;
@@ -1792,7 +1806,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                     }) as Arc<dyn Tool>
                 }),
             #[cfg(feature = "full")]
-            Provider::Antigravity => None,
+            Provider::Antigravity | Provider::Pi => None,
         }
     };
     #[cfg(feature = "full")]
@@ -1888,6 +1902,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             (Provider::Claude, Provider::Claude)
                 | (Provider::Codex, Provider::Codex)
                 | (Provider::Antigravity, Provider::Antigravity)
+                | (Provider::Pi, Provider::Pi)
         );
         #[cfg(not(feature = "full"))]
         let own = matches!((family, config.provider), (Provider::Claude, Provider::Claude));
@@ -1933,6 +1948,67 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             &|names| nanocode::RuntimeBackend::gate_extract(&harness, names),
         )?;
         builder = builder.google(harness).tools(tools);
+    }
+    #[cfg(feature = "full")]
+    if let Some(root) = pi_endpoint {
+        use nanocode::pi::PiBuilder;
+        let is_claude_model = matches!(
+            nanocode::pi::ProviderKind::for_model(model.as_str()),
+            nanocode::pi::ProviderKind::Anthropic
+        );
+        let claude_url = if is_claude_model && !root.endpoint.trim().is_empty() {
+            root.endpoint.clone()
+        } else if root.subscription {
+            "https://api.anthropic.com/v1/messages?beta=true".to_owned()
+        } else {
+            "https://api.anthropic.com/v1/messages".to_owned()
+        };
+        let pi_http = nanocode::claude::transport::HttpClient::new(
+            nanocode::claude::transport::SenderTransport(transport::WorkerTransport::CLAUDE),
+        );
+        let mut pi_claude = nanocode::ClaudeClient::with_auth_headers(
+            pi_http,
+            claude_url,
+            nanocode_http::header::HeaderMap::new(),
+        );
+        if root.subscription {
+            pi_claude = pi_claude.subscription_compatibility();
+        }
+        let openai_url = if !is_claude_model && !root.endpoint.trim().is_empty() {
+            root.endpoint.clone()
+        } else if root.subscription {
+            nanocode::pi::DEFAULT_CODEX_BASE_URL.to_owned()
+        } else {
+            nanocode::pi::DEFAULT_OPENAI_BASE_URL.to_owned()
+        };
+        let mut harness = nanocode::pi::PiHarness::new()
+            .claude(pi_claude)
+            .claude_subscription(root.subscription)
+            .openai(nanocode::pi::OpenAiEndpoint {
+                base_url: openai_url,
+                api_key: None,
+                subscription: root.subscription,
+                model_prefix: None,
+            })
+            .sender(Arc::new(transport::WorkerTransport::CODEX))
+            .auto_compact_window_tokens(config.auto_compact_window_tokens);
+        if let Some(max_tokens) = root.max_tokens {
+            harness = harness.max_output_tokens(max_tokens);
+        }
+        if let Some(workspace_root) = config.workspace.as_deref() {
+            harness = harness.workspace(workspace_root);
+        }
+        let application = instructions(root.instructions.as_deref());
+        if !application.trim().is_empty() {
+            harness = harness.instructions(application);
+        }
+        let tools = gated(
+            selected(Provider::Pi)?,
+            nanocode::tool_contract::ToolSettings::DEFAULT,
+            Provider::Pi,
+            &|names| nanocode::RuntimeBackend::gate_extract(&harness, names),
+        )?;
+        builder = builder.pi(harness.tools(tools));
     }
     if let Some((harness, _)) = claude {
         builder = builder.claude(harness.tools(gated(
@@ -2072,7 +2148,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 matches!(config.claude_orchestration, ClaudeOrchestration::Direct)
                     && !(config.remote || local)
             }
-            Provider::Antigravity => false,
+            Provider::Antigravity | Provider::Pi => false,
         };
     #[cfg(not(nanocode_gates_only))]
     let subagent_facts: Option<SubagentFacts> =

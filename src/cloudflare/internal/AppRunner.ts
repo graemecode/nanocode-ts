@@ -528,6 +528,11 @@ async function bodyText(request: Request, limit: number): Promise<string | undef
   return new TextDecoder().decode(bytes)
 }
 
+function planProvider(provider: Contracts.ModelProvider, model?: string): PlanModels.Provider {
+  if (provider !== 'pi') return provider
+  return !model || /^(claude|opus|sonnet|haiku|fable)/i.test(model) ? 'claude' : 'codex'
+}
+
 export function invalidTurn(
   input: Record<string, unknown>,
   options: invalidTurn.Options,
@@ -536,9 +541,10 @@ export function invalidTurn(
     input.provider !== undefined &&
     input.provider !== 'antigravity' &&
     input.provider !== 'claude' &&
-    input.provider !== 'codex'
+    input.provider !== 'codex' &&
+    input.provider !== 'pi'
   )
-    return json({ error: 'provider must be antigravity, claude or codex' }, 400)
+    return json({ error: 'provider must be antigravity, claude, codex or pi' }, 400)
   if (input.model !== undefined && (typeof input.model !== 'string' || !input.model))
     return json({ error: 'model must be a nonempty model ID' }, 400)
   if (
@@ -733,7 +739,6 @@ export function configDigest(
     descriptor.codesign ?? null,
     descriptor.deadline ?? null,
     descriptor.escalate ?? null,
-    descriptor.tool_result_clearing ?? null,
     descriptor.tool_result_tokens ?? null,
     descriptor.finish_check_min_requests ?? null,
     descriptor.finish_retries ?? null,
@@ -766,7 +771,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     app.subscription ??
     (plans &&
       ((account: string, env: E, provider: Contracts.ModelProvider) =>
-        plans.subscription(account, env as E & Plans.Env, provider)))
+        plans.subscription(account, env as E & Plans.Env, planProvider(provider))))
   const offered: readonly Contracts.Payer[] =
     app.payers ?? (plans || app.subscription ? ['deployment', 'plan'] : ['deployment'])
   const warm = new Map<string, WarmSession<E>>()
@@ -787,8 +792,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   ): boolean {
     if (payer === 'deployment' || payer === 'wallet') return false
     if (!subscribed) return false
-    if (provider === 'codex' && workersAiModel(model)) return false
-    if (plans && !PlanModels.serves(provider, model)) return false
+    const wireProvider: Contracts.ModelProvider =
+      provider === 'pi'
+        ? !model || /^(claude|opus|sonnet|haiku|fable)/i.test(model)
+          ? 'claude'
+          : 'codex'
+        : provider
+    if (wireProvider === 'codex' && workersAiModel(model)) return false
+    if (plans && !PlanModels.serves(wireProvider, model)) return false
     return true
   }
 
@@ -1376,7 +1387,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ? undefined
       : await buildShell(sql, scope, env, descriptor, authority, cellFetch.cell)
     const codexEndpoint =
-      provider === 'codex' && descriptor.subscription
+      (provider === 'codex' || provider === 'pi') && descriptor.subscription
         ? 'https://chatgpt.com/backend-api/codex'
         : 'https://api.openai.com/v1'
     const lingerMs = modelSocketLingerMs
@@ -2374,8 +2385,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           error: json(
             {
               error: subscribed
-                ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(descriptor.provider ?? 'claude')} plan`
-                : `sign in to your ${PlanModels.name(descriptor.provider ?? 'claude')} plan first, or choose another payer`,
+                ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
+                : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
             },
             403,
           ),
@@ -2447,8 +2458,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         error: json(
           {
             error: subscribed
-              ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(descriptor.provider ?? 'claude')} plan`
-              : `sign in to your ${PlanModels.name(descriptor.provider ?? 'claude')} plan first, or choose another payer`,
+              ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
+              : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
           },
           403,
         ),

@@ -157,7 +157,11 @@ export function config<E extends App.Env>(
           ? descriptor.subscription
             ? 'https://daily-cloudcode-pa.googleapis.com'
             : 'https://generativelanguage.googleapis.com'
-          : `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`,
+          : descriptor.provider === 'pi'
+            ? !model || /^(claude|opus|sonnet|haiku|fable)/i.test(model)
+              ? `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`
+              : codexEndpoint
+            : `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`,
     ...(descriptor.provider === 'antigravity' && descriptor.subscription
       ? { google: { auth: 'antigravity' as const } }
       : {}),

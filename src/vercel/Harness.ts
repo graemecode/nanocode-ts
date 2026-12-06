@@ -377,7 +377,9 @@ function createLocalWorld(): void {
   fs.mkdirSync(dir, { recursive: true })
   const db = new sqlite.DatabaseSync(file)
   try {
-    db.exec(`PRAGMA page_size = ${worldPageSize}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL`)
+    db.exec(
+      `PRAGMA page_size = ${worldPageSize}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL`,
+    )
   } finally {
     db.close()
   }
@@ -446,7 +448,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         : undefined
     if (session.payer === 'plan' && !plan)
       throw new Error(
-        `the ${PlanModels.name(session.provider)} plan that pays for this session is signed out; sign in again or start a new session`,
+        `the ${PlanModels.name(session.provider === 'pi' ? (!session.model || /^(claude|opus|sonnet|haiku|fable)/i.test(session.model) ? 'claude' : 'codex') : session.provider)} plan that pays for this session is signed out; sign in again or start a new session`,
       )
     const wallet = session.payer === 'wallet' ? options.wallet?.(ctx.runId) : undefined
     if (session.payer === 'wallet' && !wallet)
@@ -481,9 +483,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       (await AgentRuntime.instantiate(
         await (
           options.module ??
-          (options.codeMode === false &&
-          session.provider === 'claude' &&
-          !handed
+          (options.codeMode === false && session.provider === 'claude' && !handed
             ? Wasm.gates
             : Wasm.load)
         )(),

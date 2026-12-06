@@ -219,7 +219,6 @@ describe('NANOCODE-TS-002: AppRunner.configDigest includes all shapeTurn fields'
       { codesign: false },
       { deadline: 120_000 },
       { escalate: 3 },
-      { tool_result_clearing: 'all' },
       { tool_result_tokens: 4096 },
       { finish_check_min_requests: 2 },
       { finish_retries: 3 },

@@ -2108,10 +2108,7 @@ async function create(
     async init(config: Record<string, unknown>, host?: object): Promise<void> {
       try {
         const started = performance.now()
-        const opened = (await internal.send(
-          'init',
-          host ? { config, host } : { config },
-        )) as {
+        const opened = (await internal.send('init', host ? { config, host } : { config })) as {
           attached_hands?: string[]
           mcp_unavailable?: string[]
           rejected?: { error: string; kind: string }
@@ -2478,7 +2475,7 @@ async function create(
         }
         return
       }
-      if (state.warming === undefined && (!soleWriter(sql) || hostOptions.log_migrated === true)) {
+      if (state.warming === undefined) {
         state.warming = Promise.resolve()
         await internal.init(init, configureFields(sql, hostOptions))
         return

@@ -1,6 +1,6 @@
-export type ModelProvider = 'antigravity' | 'claude' | 'codex'
+export type ModelProvider = 'antigravity' | 'claude' | 'codex' | 'pi'
 
-export type ToolProvider = Exclude<ModelProvider, 'antigravity'>
+export type ToolProvider = 'claude' | 'codex'
 
 export type GoogleAuth = 'antigravity' | 'api_key' | 'vertex' | 'vertex_express' | 'gateway'
 

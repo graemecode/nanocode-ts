@@ -6,6 +6,7 @@ const requestHeaders: Record<Contracts.ModelProvider, RegExp> = {
   claude: /^(accept|content-type|anthropic-version|anthropic-beta|x-nanocode-hedge)$/,
   codex:
     /^(accept|content-type|openai-beta|session-id|thread-id|x-client-request-id|x-codex-beta-features|x-codex-exclude|x-codex-exclude-stream-fields|x-codex-turn-metadata|x-codex-turn-state|x-codex-window-id|x-nanocode-hedge|x-openai-internal-codex-responses-lite|x-session-affinity)$/,
+  pi: /^(accept|content-type|anthropic-version|anthropic-beta|openai-beta|originator|session_id|session-id|thread-id|x-nanocode-hedge)$/,
 }
 
 const responseHeader =
