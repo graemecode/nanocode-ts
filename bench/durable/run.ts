@@ -275,7 +275,7 @@ async function evict(worker: Worker) {
   const response = await fetch(worker.base + '/sessions/' + session + '/metrics', {
     headers: { ...headers, 'x-bench-evict': '1' },
   })
-  await response.body?.cancel()
+  if (response.status !== 204) throw new Error('evict failed: ' + response.status)
 }
 
 async function report(worker: Worker, k: number) {

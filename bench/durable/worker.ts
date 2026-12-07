@@ -455,7 +455,13 @@ export default {
     if (request.headers.has('x-bench-evict'))
       return nanocode
         .evictSession({ account: 'bench', name: 'bench' })
-        .then(() => nanocode.fetch(request, env, ctx))
+        .then(() =>
+          nanocode.fetch(request, env, ctx).then(
+            (response) => response.body?.cancel(),
+            () => undefined,
+          ),
+        )
+        .then(() => new Response(null, { status: 204 }))
     return (
       nanocode.fetch as (request: Request, env: Env, ctx?: ExecutionContext) => Promise<Response>
     )(request, env, ctx)
