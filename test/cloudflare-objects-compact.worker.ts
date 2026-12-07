@@ -143,7 +143,22 @@ export class CompactSession extends DurableObject {
           if (gate)
             Object.assign(gate, { pieces: Number(row.pieces), spilled: Number(row.spilled) })
         }
-      const head = sql.exec('SELECT slot, root FROM mws_root').one()
+      // The root a compaction moves to is carried on the newest gate row (nanocode 0bab9e884);
+      // mws_root.root is only the fallback for a store whose gates have no root column.
+      const carried =
+        Number(
+          sql
+            .exec("SELECT count(*) AS n FROM pragma_table_info('mws_gate') WHERE name = 'root'")
+            .one().n,
+        ) > 0
+      const head = sql
+        .exec(
+          carried
+            ? 'SELECT m.slot AS slot, coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * ? AND t.id < (m.slot + 1) * ? ORDER BY t.id DESC LIMIT 1), m.root) AS root FROM mws_root m'
+            : 'SELECT slot, root FROM mws_root',
+          ...(carried ? [span, span] : []),
+        )
+        .one()
       return { base: Number(head.slot) * span, gates, root: Number(head.root) }
     }
     let quiet = false
