@@ -30,7 +30,7 @@ const out = Path.resolve(
 const resume = flags.get('resume') !== '0'
 const kills = Number(flags.get('kills') ?? '0')
 const delay = Number(flags.get('delay') ?? '0')
-const cold = flags.get('cold') === '1'
+const reopenEvery = Number(flags.get('reopen-every') ?? '0')
 const orchestration = flags.get('orchestration') ?? 'direct'
 
 let storageDir = ''
@@ -271,6 +271,13 @@ async function repost(worker: Worker, k: number) {
   }
 }
 
+async function evict(worker: Worker) {
+  const response = await fetch(worker.base + '/sessions/' + session + '/metrics', {
+    headers: { ...headers, 'x-bench-evict': '1' },
+  })
+  await response.body?.cancel()
+}
+
 async function report(worker: Worker, k: number) {
   const response = await fetch(worker.base + '/sessions/' + session + '/turns/t' + k, { headers })
   return response.ok
@@ -301,7 +308,7 @@ if (kills > 0) {
   await killTest(worker)
   process.exit(0)
 }
-if (!cold) await stats(worker)
+await stats(worker)
 const turns: number[] = []
 const per: Record<string, any>[] = []
 const tracer = flags.get('strace')
@@ -326,41 +333,28 @@ let cpuTotal = 0
 let writeBytesTotal = 0
 let wcharTotal = 0
 let peak = 0
-if (cold) {
-  for (let k = 1; k <= N; k++) {
-    if (k > 1) {
-      await stop(worker)
-      worker = await launch(out, file, wrap)
-    }
-    const turnIo0 = io(worker.proc.pid!)
-    const turnCpu0 = cpu(worker.proc.pid!)
-    const t = await turn(worker, k)
-    turns.push(t.ms)
-    const s = await stats(worker)
-    const turnIo1 = io(worker.proc.pid!)
-    const turnCpu1 = cpu(worker.proc.pid!)
-    cpuTotal += turnCpu1 - turnCpu0
-    writeBytesTotal += turnIo1.write_bytes! - turnIo0.write_bytes!
-    wcharTotal += turnIo1.wchar! - turnIo0.wchar!
-    peak = Math.max(peak, status(worker.proc.pid!, 'VmHWM'))
-    per.push({ ...s.stats, database_bytes: s.database_bytes })
-  }
-} else {
-  const io0 = io(worker.proc.pid!)
-  const cpu0 = cpu(worker.proc.pid!)
-  for (let k = 1; k <= N; k++) {
-    const t = await turn(worker, k)
-    turns.push(t.ms)
-    const s = await stats(worker)
-    per.push({ ...s.stats, database_bytes: s.database_bytes })
-  }
-  const io1 = io(worker.proc.pid!)
-  const cpu1 = cpu(worker.proc.pid!)
-  cpuTotal = cpu1 - cpu0
-  writeBytesTotal = io1.write_bytes! - io0.write_bytes!
-  wcharTotal = io1.wchar! - io0.wchar!
-  peak = status(worker.proc.pid!, 'VmHWM')
+const io0 = io(worker.proc.pid!)
+const cpu0 = cpu(worker.proc.pid!)
+for (let k = 1; k <= N; k++) {
+  const reopened = reopenEvery > 0 && k % reopenEvery === 0
+  if (reopened) await evict(worker)
+  const turnCpu0 = cpu(worker.proc.pid!)
+  const t = await turn(worker, k)
+  turns.push(t.ms)
+  const s = await stats(worker)
+  per.push({
+    ...s.stats,
+    cpu_ms: cpu(worker.proc.pid!) - turnCpu0,
+    database_bytes: s.database_bytes,
+    reopened,
+  })
 }
+const io1 = io(worker.proc.pid!)
+const cpu1 = cpu(worker.proc.pid!)
+cpuTotal = cpu1 - cpu0
+writeBytesTotal = io1.write_bytes! - io0.write_bytes!
+wcharTotal = io1.wchar! - io0.wchar!
+peak = status(worker.proc.pid!, 'VmHWM')
 let traced: Record<string, number> | undefined
 if (tracer) {
   const exited = new Promise((resolve) => tracer.once('exit', resolve))
@@ -385,6 +379,10 @@ const last = await stats(worker, true)
 const statuses = await readback(worker)
 const diskOpen = du(storageDir)
 const sum = (key: string) => per.reduce((total, entry) => total + (entry[key] ?? 0), 0)
+const warmTurns = per.filter((entry) => !entry.reopened)
+const reopenedTurns = per.filter((entry) => entry.reopened)
+const warmCpuMs = mean(warmTurns.map((entry) => entry.cpu_ms))
+const reopenCpuMs = mean(reopenedTurns.map((entry) => entry.cpu_ms))
 const firstTen = per.slice(0, 10)
 const lastTen = per.slice(-10)
 const cpuMsPerTurn = cpuTotal / N
@@ -422,10 +420,19 @@ const result: Record<string, unknown> = {
       : ''),
   N,
   delay_ms: delay,
-  cold,
+  reopen_every: reopenEvery,
   total_ms: r3(turns.reduce((a, b) => a + b, 0)),
   turn_ms_p50: r3(median(turns)),
   cpu_ms_per_turn: r3(cpuMsPerTurn),
+  warm_cpu_ms_per_turn: r3(warmCpuMs),
+  warm_billed_rows_read_per_turn: r3(mean(warmTurns.map((entry) => entry.billed_rows_read))),
+  warm_billed_rows_written_per_turn: r3(mean(warmTurns.map((entry) => entry.billed_rows_written))),
+  reopens: reopenedTurns.length,
+  reopen_cpu_ms_per_turn: r3(reopenCpuMs),
+  reopen_billed_rows_read_per_turn: r3(mean(reopenedTurns.map((entry) => entry.billed_rows_read))),
+  reopen_billed_rows_written_per_turn: r3(
+    mean(reopenedTurns.map((entry) => entry.billed_rows_written)),
+  ),
   turn_ms_first10_mean: r3(mean(turns.slice(0, 10))),
   turn_ms_last10_mean: r3(mean(turns.slice(-10))),
   sql_statements_per_turn: r3(sum('statements') / N),
@@ -512,10 +519,18 @@ if (resume && storageKind === 'disk') {
   const t = await turn(worker, N + 1)
   const r2 = io(worker.proc.pid!)
   const after = await stats(worker)
+  const coldCpuMs = cpu(worker.proc.pid!)
+  const coldExtraCpuMs = coldCpuMs - (reopenCpuMs ?? warmCpuMs ?? 0)
   const final = await report(worker, N + 1)
   const resumeStatuses = await readback(worker)
   const reposts = [await repost(worker, 1), await repost(worker, Math.ceil(N / 2))]
+  const costs = result.cost_usd_per_1m_turns as Record<string, number | null>
+  costs.cold_isolate_cpu_usd = r4((coldExtraCpuMs / N) * 0.02)
+  costs.total_usd = r4(totalUsd + (coldExtraCpuMs / N) * 0.02)
   Object.assign(result, {
+    cold_isolate_cpu_ms: r3(coldCpuMs),
+    cold_isolate_extra_cpu_ms: r3(coldExtraCpuMs),
+    cold_isolate_cpu_ms_per_turn: r3(coldExtraCpuMs / N),
     resume_launch_ms: r3(launchMs),
     resume_warm_status: warm.status,
     resume_open_ms: r3(openMs),

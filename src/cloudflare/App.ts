@@ -2916,7 +2916,11 @@ export function compose<E extends Env>(
     return response.ok || response.status === 410
   }
 
-  return { AgentSession, deleteSession, fetch }
+  async function evictSession(target: { account: string; name: string }): Promise<void> {
+    await runner.evict(target.account, target.name)
+  }
+
+  return { AgentSession, deleteSession, evictSession, fetch }
 }
 
 export declare namespace create {
@@ -3031,6 +3035,7 @@ export declare namespace create {
       env: E,
     ) => DurableObject<E> & AppRunner.AgentSessionStub & { alarm(): Promise<void> }
     deleteSession(env: E, options: { account: string; name: string }): Promise<boolean>
+    evictSession(options: { account: string; name: string }): Promise<void>
     fetch(request: Request, env: E, ctx?: ExecutionContext): Promise<Response>
   }
 

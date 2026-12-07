@@ -430,6 +430,10 @@ export class AgentSession extends hosted {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    if (request.headers.has('x-bench-evict')) {
+      this.bench.abort('bench reopen')
+      return new Response(null, { status: 204 })
+    }
     if (request.headers.has('x-bench-stats'))
       return Response.json({
         database_bytes: this.bench.storage.sql.databaseSize,
@@ -448,6 +452,10 @@ export class AgentSession extends hosted {
 export default {
   fetch: (request: Request, env: Env, ctx: ExecutionContext) => {
     if (new URL(request.url).pathname === '/health') return Response.json({ ok: true })
+    if (request.headers.has('x-bench-evict'))
+      return nanocode
+        .evictSession({ account: 'bench', name: 'bench' })
+        .then(() => nanocode.fetch(request, env, ctx))
     return (
       nanocode.fetch as (request: Request, env: Env, ctx?: ExecutionContext) => Promise<Response>
     )(request, env, ctx)
