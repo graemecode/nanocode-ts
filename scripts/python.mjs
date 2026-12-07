@@ -10,6 +10,7 @@ import {
   symlinkSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
@@ -90,7 +91,24 @@ export function build() {
       '--target-dir',
       '../target/python',
     ],
-    { cwd: join(root, 'python'), stdio: 'inherit' },
+    {
+      cwd: join(root, 'python'),
+      // Same path remaps as the other wasm builds: panic locations would otherwise embed this
+      // machine's cargo home, so python.wasm differed between machines building the same source.
+      env: {
+        ...process.env,
+        RUSTFLAGS: [
+          process.env.RUSTFLAGS,
+          '--remap-path-prefix=' + root.replace(/\/$/, '') + '=/nanocode-ts',
+          '--remap-path-prefix=' +
+            (process.env.CARGO_HOME || join(homedir(), '.cargo')) +
+            '=/cargo',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      },
+      stdio: 'inherit',
+    },
   )
   if (result.error) throw result.error
   if (result.status !== 0) process.exit(result.status ?? 1)
