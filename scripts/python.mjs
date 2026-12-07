@@ -93,10 +93,15 @@ export function build() {
     ],
     {
       cwd: join(root, 'python'),
-      // Same path remaps as the other wasm builds: panic locations would otherwise embed this
-      // machine's cargo home, so python.wasm differed between machines building the same source.
+      // The same source builds the same python.wasm on any machine: panic locations would embed
+      // this checkout's path and cargo home without the remaps, sys.version would hold the build's
+      // clock and time zone without SOURCE_DATE_EPOCH, and the interpreter's build script would
+      // describe whichever git repository holds the extracted source without GIT_DIR pointing at
+      // none (the source is an archive of the pinned revision, not a checkout).
       env: {
         ...process.env,
+        SOURCE_DATE_EPOCH: process.env.SOURCE_DATE_EPOCH || '0',
+        GIT_DIR: join(root, 'target', 'python-no-git'),
         RUSTFLAGS: [
           process.env.RUSTFLAGS,
           '--remap-path-prefix=' + root.replace(/\/$/, '') + '=/nanocode-ts',
