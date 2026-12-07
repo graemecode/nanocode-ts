@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { AgentRuntime } from 'nanocode-ts'
 import type * as Contracts from '../src/Contracts.ts'
 import type * as Lease from '../src/cloudflare/internal/Lease.ts'
 import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
+import * as SessionOptions from '../src/cloudflare/internal/SessionOptions.ts'
 import { installDstHooks } from './dst/hooks.ts'
 import { Rng, SimDurableObjectState, wrapDoActor } from './dst/sim.ts'
 
@@ -260,4 +263,100 @@ test('open reads answered from the read ahead match the store under random write
   assert.equal(checked, 300 * 40)
   for (const count of Object.values(seen)) assert.ok(count > 0)
   if (process.env.OPEN_READS_COUNTS) console.log(JSON.stringify(seen))
+})
+
+function reply(step: number): Response {
+  const events = [
+    [
+      'message_start',
+      {
+        type: 'message_start',
+        message: {
+          id: 'm' + step,
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-haiku-5-5',
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 8, output_tokens: 0 },
+        },
+      },
+    ],
+    [
+      'content_block_start',
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    ],
+    [
+      'content_block_delta',
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+    ],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    [
+      'message_delta',
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+    ],
+    ['message_stop', { type: 'message_stop' }],
+  ] as const
+  const body = events
+    .map(([name, data]) => 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n')
+    .join('')
+  return new Response(new TextEncoder().encode(body), {
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+test("an evicted session's open read list stays under one 4,096-byte billed row", async () => {
+  const module = await WebAssembly.compile(
+    readFileSync(new URL('../dist/nanocode_wasm.wasm', import.meta.url)),
+  )
+  const state = new SimDurableObjectState('size')
+  const session = object(state)
+  let step = 0
+  let turn = 0
+  let evicted: AgentRuntime.AgentRuntime | undefined
+  const sizes: number[] = []
+  try {
+    for (let lease = 0; lease < 8; lease++) {
+      const { sql } = await open(session)
+      const runtime = await AgentRuntime.instantiate(module, sql, { published() {} })
+      await runtime.open(
+        {
+          scope: 's',
+          session_id: '01a22500-0000-7000-8000-000000000002',
+          provider: 'claude',
+          model: 'claude-haiku-5-5',
+          endpoint: 'https://api.anthropic.com/v1/messages',
+          subscription: false,
+          code_mode: false,
+          hands: false,
+          tools: [],
+        },
+        { dispatch: async () => reply(step++) },
+      )
+      await evicted?.dispose().catch(() => undefined)
+      evicted = runtime
+      for (let i = 0; i < 50; i++) {
+        const id = 't' + turn++
+        await runtime.submit('s', { request_id: id, prompt: 'go', metadata: {} })
+        for (;;) {
+          const next = (await runtime.pending('s'))[0]
+          if (!next) break
+          await runtime.drive(next.report.request_id)
+        }
+        assert.equal((await runtime.turn('s', id))?.report.status, 'completed')
+        await runtime.snapshot({ gates: SessionOptions.snapshotGates })
+      }
+      const list = stored(state)
+      if (list !== undefined) sizes.push(Buffer.byteLength(list))
+    }
+  } finally {
+    await evicted?.dispose().catch(() => undefined)
+  }
+  assert.ok(sizes.length >= 6, sizes.join(' '))
+  assert.ok(Math.max(...sizes) < 4096, sizes.join(' '))
 })

@@ -381,21 +381,32 @@ function unpackValue(value: PackedValue): Contracts.SqlValue {
 
 export function packOpenReads(reads: readonly OpenRead[]): string | undefined {
   if (reads.length === 0 || reads.length > openReadsMax) return undefined
+  const seen = new Map<Contracts.SqlValue, number>()
   const packed = JSON.stringify(
-    reads.map((read) => [read.kind, read.statements.map((statement) => statement.map(packValue))]),
+    reads.map((read) => [
+      read.kind,
+      read.statements.map(([sql, ...params]) => {
+        const index = seen.get(sql)
+        if (index === undefined) seen.set(sql, seen.size)
+        return [index ?? sql, ...params.map(packValue)]
+      }),
+    ]),
   )
   return packed.length <= openReadsBytes ? packed : undefined
 }
 
 export function openReadAhead(store: transaction.Store, packed: string): ReadAhead[] {
   const found: ReadAhead[] = []
+  const seen: PackedValue[] = []
   for (const [kind, packedStatements] of JSON.parse(packed) as [
     Contracts.SqlKind,
     PackedValue[][],
   ][]) {
-    const statements = packedStatements.map((statement) =>
-      statement.map(unpackValue),
-    ) as Contracts.Statement[]
+    const statements = packedStatements.map(([sql = null, ...params]) => {
+      if (typeof sql === 'number') sql = seen[sql] ?? null
+      else seen.push(sql)
+      return [sql, ...params].map(unpackValue)
+    }) as Contracts.Statement[]
     try {
       const rows = store.transaction(kind, 'read_ahead', statements, 'read')
       found.push({ kind, rows, shared: true, statements })
