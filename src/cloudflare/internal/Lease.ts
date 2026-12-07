@@ -237,7 +237,10 @@ export type ReadAhead = {
  * templates those gates name. Copied from nanocode's binary-row statements at the pinned revision
  * (crates/core/gatelog/src/sqlite.rs RAW and ROOT_PRESENT, crates/core/durability/src/sql.rs); the
  * read-only open in test/cloudflare-objects.test.ts fails when the runtime stops issuing one, and
- * a read it misses goes over sqlRead as before.
+ * a read it misses goes over sqlRead as before. On a store written before nanocode 0bab9e884 it
+ * first adds mws_gate.root as nanocode's carry_roots does, so that open reads ahead too. Past a
+ * snapshot it also reads the gates after snapshot_seq, the head transaction recorded when that
+ * snapshot was put (noteSnapshot), as the runtime's mws_live read does.
  */
 const gateSql = {
   format: 'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1',
@@ -248,6 +251,9 @@ const gateSql = {
   records:
     'SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest',
   root: "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate' AND instr(sql, ' root INTEGER') > 0",
+  carry: 'ALTER TABLE mws_gate ADD COLUMN root INTEGER',
+  after:
+    'SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), CAST(?3 AS INTEGER) + 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id',
   template: 'SELECT body FROM mws_template WHERE digest = ?1',
   templates:
     'SELECT digest, body FROM mws_template WHERE length(digest) = 32 ORDER BY digest LIMIT ?1',
@@ -289,7 +295,15 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
   }
   once([[gateSql.format, 'gatelog']])
   once([[gateSql.records, latin1('\0nanocode-session\0'), latin1('\0nanocode-session\x01')]])
-  once([[gateSql.root]])
+  const probe: Contracts.Statement[] = [[gateSql.root]]
+  let rooted = run(probe)
+  if (rooted?.[0]?.[0]?.[0] === '0') {
+    try {
+      store.transaction('log', 'mws_root_column', [[gateSql.carry]], 'schema')
+    } catch {}
+    rooted = run(probe)
+  }
+  if (rooted) found.push({ kind: 'log', rows: rooted, shared: false, statements: probe })
   const key = run([[gateSql.key, options.session_id]])?.[0]?.[0]?.[0]
   if (typeof key === 'string') {
     const snapshot = '\0nanocode-snapshot\0' + options.session_id
@@ -301,7 +315,7 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
     const opened = run(open)
     if (opened) {
       found.push({ kind: 'log', rows: opened, shared: false, statements: open })
-      if (opened[0]?.length)
+      if (opened[0]?.length) {
         once([
           [
             gateSql.page,
@@ -310,6 +324,14 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
             String(snapshotPageRows),
           ],
         ])
+        const last = opened[1]?.[0]?.[1]
+        const kept = options.snapshot_seq
+        if (typeof last === 'string' && kept !== undefined && BigInt(last) > BigInt(kept))
+          once([
+            [gateSql.head, key, gateSpan, gateTail],
+            [gateSql.after, key, gateSpan, kept],
+          ])
+      }
     }
   }
   for (const [digest, body] of run([[gateSql.templates, readAheadTemplates]])?.[0] ?? [])
@@ -323,7 +345,11 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
 }
 
 export declare namespace readAhead {
-  type Options = { session_id: string; tables: ReadonlySet<string> }
+  type Options = {
+    session_id: string
+    snapshot_seq?: string | undefined
+    tables: ReadonlySet<string>
+  }
 }
 
 export type OpenRead = { kind: Contracts.SqlKind; statements: Contracts.Statement[] }
@@ -384,6 +410,49 @@ export function take(metadata: Metadata.Metadata): number {
   return epoch
 }
 
+const snapshotPrefix = '\0nanocode-snapshot\0'
+
+export function snapshotSeqKey(session_id: string): string {
+  return 'snapshot_seq:' + session_id
+}
+
+function noteSnapshot(
+  store: transaction.Store,
+  metadata: Metadata.Metadata,
+  statements: Contracts.Statement[],
+): void {
+  for (const statement of statements)
+    for (const value of statement.slice(1)) {
+      if (!(value instanceof ArrayBuffer || ArrayBuffer.isView(value))) continue
+      const bytes =
+        value instanceof ArrayBuffer
+          ? new Uint8Array(value)
+          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      if (bytes.length <= snapshotPrefix.length) continue
+      const text = String.fromCharCode(...bytes.subarray(0, 256))
+      if (!text.startsWith(snapshotPrefix)) continue
+      const session_id = text.slice(snapshotPrefix.length).split('\0')[0]!
+      const key = store.transaction(
+        'log',
+        'read_ahead',
+        [[gateSql.key, session_id]],
+        'read',
+      )[0]?.[0]?.[0]
+      if (typeof key !== 'string') return
+      const head = store.transaction(
+        'log',
+        'read_ahead',
+        [[gateSql.head, key, gateSpan, gateTail]],
+        'read',
+      )
+      const last = head[0]?.[0]?.[1]
+      if (typeof last !== 'string') return
+      if (metadata.get(snapshotSeqKey(session_id)) !== last)
+        metadata.set(snapshotSeqKey(session_id), last)
+      return
+    }
+}
+
 export function transaction(
   store: transaction.Store,
   options: transaction.Options,
@@ -406,15 +475,17 @@ export function transaction(
         for (const [key, value] of Object.entries(options.set_metadata))
           options.metadata.set(key, value)
       }
-      return {
-        kind: 'rows',
-        rows: store.transaction(
-          options.kind,
-          options.operation,
-          options.statements,
-          options.access,
-        ),
-      }
+      const rows = store.transaction(
+        options.kind,
+        options.operation,
+        options.statements,
+        options.access,
+      )
+      if (options.operation === 'mws_put_snapshot')
+        try {
+          noteSnapshot(store, options.metadata, options.statements)
+        } catch {}
+      return { kind: 'rows', rows }
     })
   } catch (error) {
     return toSqlError(error)
