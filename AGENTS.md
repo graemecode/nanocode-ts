@@ -241,3 +241,15 @@ node scripts/reference-publish.mjs --verify ARTIFACT_DIRECTORY RECEIPT_JSON
 ```
 
 Reference acquisition and notice review remain required. Do not publish the private vendor tree while its notice coverage is incomplete.
+
+## Measurement integrity
+
+A benchmark number is a claim. These hold for every agent and every change, whatever a prompt asks for.
+
+- A score counts every attempted row. Errors, timeouts, refusals and infrastructure failures stay in the denominator as failures, and are also reported by class. Nothing is dropped after the run.
+- Never change what scores a change in the same change. Tasks, verifiers, timeouts, task sets and subsets, retry and verdict classification, gate thresholds and ceilings, and scoreboard aggregation change alone, in a reviewed pull request that states the effect on existing scores. Never push these straight to the default branch.
+- A rerun replaces a whole cell: every row of one arm on one build. Never rerun only failed or errored rows and merge them into an earlier run.
+- Compare arms only on the same tasks, repetitions and build. A partial run is shown as partial, never ranked against a complete one.
+- "Fixed" or "faster" names a before and an after run on the same rows. A projection is labelled as one.
+- A surprising win is a suspected bug until someone other than its author has recomputed it from the raw runs.
+- Prompts and tool text carry nothing aimed at a benchmark task or its wording. A prompt change is justified by the frontier harness it copies, not by an eval it raises.
