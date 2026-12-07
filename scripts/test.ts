@@ -103,6 +103,7 @@ try {
         'test/test-fixtures.test.ts',
         'test/vercel-carry.test.ts',
         'test/vercel-live.test.ts',
+        'test/vercel-prune.test.ts',
       ],
       {
         cwd: Wasm.root,

@@ -122,9 +122,16 @@ export function create(batches: Journal.Transaction[][]): LocalSql {
 
   const pruneRetiredGates = (): Contracts.Statement[] => {
     if (!hasTable('mws_root') || !hasTable('mws_gate')) return []
+    // nanocode carries the compaction root on each gate row (0bab9e884) and stops moving
+    // mws_root.root at compaction (b696bd9bd): read the newest gate's root, falling back to
+    // mws_root.root for gates written before the column.
+    const carried =
+      db.prepare("SELECT 1 FROM pragma_table_info('mws_gate') WHERE name = 'root'").all().length > 0
     const roots = db
       .prepare(
-        'SELECT CAST(slot AS TEXT) AS slot, CAST(root AS TEXT) AS root FROM mws_root WHERE root > 1',
+        carried
+          ? 'SELECT slot, root FROM (SELECT CAST(m.slot AS TEXT) AS slot, CAST(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * 4294967296 AND t.id < (m.slot + 1) * 4294967296 ORDER BY t.id DESC LIMIT 1), m.root) AS TEXT) AS root FROM mws_root m) WHERE CAST(root AS INTEGER) > 1'
+          : 'SELECT CAST(slot AS TEXT) AS slot, CAST(root AS TEXT) AS root FROM mws_root WHERE root > 1',
       )
       .all() as { root: string; slot: string }[]
     const spill = hasTable('mws_spill')
