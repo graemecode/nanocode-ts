@@ -1454,6 +1454,7 @@ export function compose<E extends Env>(
         ...meta,
         read_ahead: Lease.readAhead(this.store, {
           session_id: meta.session_id,
+          snapshot_seq: this.metadata.get(Lease.snapshotSeqKey(meta.session_id)),
           tables: this.tables,
         }),
       }

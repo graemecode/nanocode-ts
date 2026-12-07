@@ -435,9 +435,14 @@ describe('A Claude session on Durable Object SQLite', () => {
       Assert.deepEqual(resumed.bodies[2], [], 'a repost of t-500 sends no model request')
       Assert.deepEqual(resumed.reads[1], ['completed', 'completed'])
       Assert.equal(resumed.gates, first.gates, 'a repost writes no gate')
-      const look = async (ahead: boolean) => {
+      const look = async (
+        ahead: boolean,
+        old = false,
+        tail = 0,
+        read = ['t-1', 't-500', 't-1000'],
+      ) => {
         const response = await fetch(worker.base + '/look', {
-          body: JSON.stringify({ ahead, read: ['t-1', 't-500', 't-1000'] }),
+          body: JSON.stringify({ ahead, old, read, tail }),
           method: 'POST',
         })
         const text = await response.text()
@@ -451,10 +456,40 @@ describe('A Claude session on Durable Object SQLite', () => {
       }
       const plain = await look(false)
       const ahead = await look(true)
+      const oldPlain = await look(false, true)
+      const oldAhead = await look(true, true)
+      const tailRead = ['t-1', 't-1000', 'x-1', 'x-2', 'x-5']
+      const tailPlain = await look(false, false, 3, tailRead)
+      const tailAhead = await look(true, false, 0, tailRead)
       Assert.deepEqual(plain.statuses, ['completed', 'completed', 'completed'])
       Assert.deepEqual(ahead.statuses, plain.statuses)
       Assert.equal(ahead.missed, 0, 'a read-only open issues every read it read ahead')
       Assert.equal(ahead.reads, 0, 'a read-only open makes no sqlRead of ' + plain.reads)
+      Assert.deepEqual(oldPlain.statuses, plain.statuses)
+      Assert.deepEqual(oldAhead.statuses, plain.statuses)
+      Assert.equal(
+        oldAhead.reads,
+        0,
+        'a read-only open of a store without mws_gate.root makes no sqlRead of ' + oldPlain.reads,
+      )
+      Assert.deepEqual(tailPlain.statuses, [
+        'completed',
+        'completed',
+        'completed',
+        'completed',
+        'completed',
+      ])
+      Assert.deepEqual(tailAhead.statuses, tailPlain.statuses)
+      Assert.equal(
+        tailAhead.missed,
+        0,
+        'a read-only open past the snapshot issues every read it read ahead',
+      )
+      Assert.equal(
+        tailAhead.reads,
+        0,
+        'a read-only open past the snapshot makes no sqlRead of ' + tailPlain.reads,
+      )
     } finally {
       await stop(worker)
       Fs.rmSync(dir, { force: true, recursive: true })

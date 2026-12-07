@@ -4,6 +4,7 @@ import * as AgentRuntime from '../src/AgentRuntime.ts'
 import type * as Contracts from '../src/Contracts.ts'
 import * as Sql from '../src/cloudflare/Sql.ts'
 import * as Lease from '../src/cloudflare/internal/Lease.ts'
+import * as Metadata from '../src/cloudflare/internal/Metadata.ts'
 import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
 
 // A Durable Object that drives a Claude session on its own SQLite storage: turns, a manual
@@ -239,12 +240,74 @@ export class CompactSession extends DurableObject {
     return { bodies, compacted, compactions, gates, reads, reposts, written }
   }
 
-  async look(request: { ahead: boolean; read: string[] }): Promise<{
+  async look(request: { ahead: boolean; old?: boolean; read: string[]; tail?: number }): Promise<{
     missed: number
     reads: number
     rows_read: number
     statuses: string[]
   }> {
+    if (request.old) this.ctx.storage.sql.exec('ALTER TABLE mws_gate DROP COLUMN root')
+    this.ctx.storage.sql.exec(
+      'CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID',
+    )
+    const metadata = Metadata.create(this.ctx.storage)
+    const writeTail = async (from: number, to: number, close: boolean) => {
+      let call = 1000000 + from * 100
+      const direct = Sql.create(this.ctx.storage)
+      const epoch = metadata.transaction(() => Lease.take(metadata))
+      const remote = RemoteSql.create(
+        {
+          async sqlTransaction(request) {
+            return Lease.transaction(direct, { ...request, metadata })
+          },
+        },
+        { epoch, valueLimit: Sql.valueLimitBytes },
+      )
+      const writer = await AgentRuntime.instantiate(wasm, remote, {
+        live() {},
+        log_restarts: 4,
+        log_retained_turns: 8,
+        memory_budget: Sql.valueLimitBytes,
+        published() {},
+        resume: true,
+        wake() {},
+      })
+      await writer.open(config, {
+        async dispatch(request: { body: Uint8Array | ReadableStream<Uint8Array> }) {
+          const bytes =
+            request.body instanceof Uint8Array
+              ? request.body
+              : new Uint8Array(await new Response(request.body).arrayBuffer())
+          const sse = events(call++, decoder.decode(bytes))
+            .map(([name, data]) => 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n')
+            .join('')
+          return new Response(encoder.encode(sse), {
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        },
+        tools: { call: async () => 'file-content' },
+      })
+      for (let k = from; k <= to; k++) {
+        const id = 'x-' + k
+        const submitted = await writer.submit('s', {
+          metadata: {},
+          prompt: 'tail ' + k,
+          request_id: id,
+        })
+        if (submitted.submitted !== 'accepted') throw new Error(JSON.stringify(submitted))
+        for (;;) {
+          const next = (await writer.pending('s'))[0]
+          if (!next) break
+          await writer.drive(next.report.request_id)
+        }
+      }
+      if (close) await writer.dispose()
+    }
+    if (request.tail) {
+      await writeTail(1, 2, true)
+      await writeTail(3, 2 + request.tail, false)
+    }
+    const snapshot_seq = metadata.get(Lease.snapshotSeqKey(config.session_id))
     let rows_read = 0
     const host = Sql.create(this.ctx.storage, {
       observe: (observation) => (rows_read += observation.rows_read),
@@ -255,7 +318,7 @@ export class CompactSession extends DurableObject {
       ),
     )
     const readAhead = request.ahead
-      ? Lease.readAhead(host, { session_id: config.session_id, tables })
+      ? Lease.readAhead(host, { session_id: config.session_id, snapshot_seq, tables })
       : []
     let reads = 0
     const sql = RemoteSql.readOnly(
@@ -314,7 +377,9 @@ export default {
     const stub = env.COMPACT.get(env.COMPACT.idFromName('compact'))
     const body = await request.json()
     if (new URL(request.url).pathname === '/look')
-      return Response.json(await stub.look(body as { ahead: boolean; read: string[] }))
+      return Response.json(
+        await stub.look(body as { ahead: boolean; read: string[]; tail?: number }),
+      )
     return Response.json(await stub.run(body as Step[]))
   },
 }
