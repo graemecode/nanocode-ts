@@ -246,7 +246,16 @@ export class CompactSession extends DurableObject {
     rows_read: number
     statuses: string[]
   }> {
-    if (request.old) this.ctx.storage.sql.exec('ALTER TABLE mws_gate DROP COLUMN root')
+    if (request.old) {
+      // A writer from before the gate root column (nanocode 0bab9e884) moved mws_root.root at
+      // each compaction. Leave the store as that writer would have, then drop the column.
+      this.ctx.storage.sql.exec(
+        'UPDATE mws_root SET root = coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= mws_root.slot * ? AND t.id < (mws_root.slot + 1) * ? ORDER BY t.id DESC LIMIT 1), root)',
+        span,
+        span,
+      )
+      this.ctx.storage.sql.exec('ALTER TABLE mws_gate DROP COLUMN root')
+    }
     this.ctx.storage.sql.exec(
       'CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID',
     )
