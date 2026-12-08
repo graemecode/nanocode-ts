@@ -613,6 +613,15 @@ export type SimRuntimeFaults = {
     | ((info: { id: number; requestId: string; scope: string }) => Promise<void>)
     | undefined
   onDispose?: ((info: { id: number; sessionId: string }) => Promise<void>) | undefined
+  onPage?:
+    | ((info: {
+        after: number
+        id: number
+        limit: number
+        options: string | Contracts.LogPageOptions | undefined
+        scope: string
+      }) => void)
+    | undefined
 }
 
 export class SimRuntimeRegistry {

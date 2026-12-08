@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import * as Remote from '../src/Remote.ts'
 import type * as AppTypes from '../src/cloudflare/internal/AppEntry.ts'
 import { installDstHooks } from './dst/hooks.ts'
 import { SimDurableObjectState, SimWebSocket } from './dst/sim.ts'
@@ -11,9 +12,18 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function makeHarness(options: { recoveryDelayMs?: number; remoteTimeoutMs?: number } = {}) {
+function makeHarness(
+  options: {
+    maxHandDeadlineExtendMs?: number
+    recoveryDelayMs?: number
+    remoteTimeoutMs?: number
+  } = {},
+) {
   const created = App.create({
     egress: () => ({ fetch: () => Promise.resolve(new Response('ok')) }),
+    ...(options.maxHandDeadlineExtendMs === undefined
+      ? {}
+      : { maxHandDeadlineExtendMs: options.maxHandDeadlineExtendMs }),
     provider: 'claude',
     recoveryDelayMs: options.recoveryDelayMs ?? 40,
     remoteTimeoutMs: options.remoteTimeoutMs ?? 120,
@@ -437,5 +447,264 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
     assert.ok(resAwait.frame && resAwait.frame.includes('await-ok'))
     assert.equal(resBash.kind, 'recovered')
     assert.ok(resBash.frame && resBash.frame.includes('bash-ok'))
+  })
+
+  it('caps cumulative deadline extensions across repeated updates and DO restarts', async () => {
+    const { doState, instantiate } = makeHarness({
+      maxHandDeadlineExtendMs: 250,
+      recoveryDelayMs: 40,
+      remoteTimeoutMs: 100,
+    })
+    let session = instantiate()
+    let attached = await attachHand(session, doState, {
+      hand: 'box-1',
+      runtimeId: 'rt-cap',
+    })
+    const begun = await session.begin({ scope: 'owner' })
+    assert.equal(begun.kind, 'leased')
+
+    await session.handRecord({
+      connection: attached.connection,
+      epoch: begun.epoch,
+      request: {
+        frames: [
+          JSON.stringify({
+            id: 30,
+            operation: {
+              Execute: {
+                context: { call_id: 'call-capped', session_id: 's-deadline' },
+                local_tools: [],
+                source: '// @exec: {"yield_time_ms": 50}\nawait tools.Bash({ command: "hang" })',
+              },
+            },
+            type: 'request',
+          }),
+        ],
+        op: 'remote_send',
+      },
+      scope: 'owner',
+    })
+
+    const initialRow = doState.storage.sql
+      .exec<{ deadline: number; max_deadline: number }>(
+        'SELECT deadline, max_deadline FROM hand_requests WHERE id = 30',
+      )
+      .toArray()[0]!
+    assert.equal(initialRow.max_deadline, initialRow.deadline + 250)
+
+    await session.webSocketMessage(
+      attached.serverWs as unknown as WebSocket,
+      JSON.stringify({ id: 30, type: 'update', update: { await_ms: 400 } }),
+    )
+    const afterFirst = doState.storage.sql
+      .exec<{ deadline: number }>('SELECT deadline FROM hand_requests WHERE id = 30')
+      .toArray()[0]!.deadline
+    assert.equal(afterFirst, initialRow.max_deadline)
+
+    await sleep(80)
+    await session.webSocketMessage(
+      attached.serverWs as unknown as WebSocket,
+      JSON.stringify({
+        id: 30,
+        type: 'update',
+        update: { call_id: 'nested-hang', input: { command: 'hang', timeout: 500 }, name: 'Bash' },
+      }),
+    )
+    const afterSecond = doState.storage.sql
+      .exec<{ deadline: number }>('SELECT deadline FROM hand_requests WHERE id = 30')
+      .toArray()[0]!.deadline
+    assert.equal(afterSecond, initialRow.max_deadline)
+
+    session = instantiate()
+    attached = await attachHand(session, doState, {
+      hand: 'box-1',
+      runtimeId: 'rt-cap',
+    })
+    await sleep(50)
+    await session.webSocketMessage(
+      attached.serverWs as unknown as WebSocket,
+      JSON.stringify({ id: 30, type: 'update', update: { await_ms: 400 } }),
+    )
+    const afterRestart = doState.storage.sql
+      .exec<{ deadline: number }>('SELECT deadline FROM hand_requests WHERE id = 30')
+      .toArray()[0]!.deadline
+    assert.equal(afterRestart, initialRow.max_deadline)
+  })
+
+  it('migrates legacy hand_requests rows without max_deadline and caps extensions', async () => {
+    const { doState, instantiate } = makeHarness({
+      maxHandDeadlineExtendMs: 200,
+      recoveryDelayMs: 40,
+      remoteTimeoutMs: 100,
+    })
+    const initialDeadline = Date.now() + 150
+    doState.storage.sql.exec(
+      'CREATE TABLE hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, reply TEXT, replied INTEGER, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID',
+    )
+    doState.storage.sql.exec(
+      'INSERT INTO hand_requests (hand, runtime, id, scope, session_id, call_id, deadline) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'box-1',
+      'rt-legacy',
+      50,
+      'owner',
+      's-deadline',
+      'call-legacy',
+      initialDeadline,
+    )
+
+    const session = instantiate()
+    const attached = await attachHand(session, doState, {
+      hand: 'box-1',
+      runtimeId: 'rt-legacy',
+    })
+    await session.webSocketMessage(
+      attached.serverWs as unknown as WebSocket,
+      JSON.stringify({ id: 50, type: 'update', update: { await_ms: 500 } }),
+    )
+    const row = doState.storage.sql
+      .exec<{ deadline: number; max_deadline: number | null }>(
+        'SELECT deadline, max_deadline FROM hand_requests WHERE id = 50',
+      )
+      .toArray()[0]!
+    assert.equal(row.max_deadline, initialDeadline + 200)
+    assert.equal(row.deadline, initialDeadline + 200)
+  })
+
+  it('fast-fails handRecover on handLeft and dead sockets while preserving reconnect grace', async () => {
+    const { doState, instantiate } = makeHarness({ recoveryDelayMs: 40, remoteTimeoutMs: 120 })
+    const session = instantiate()
+    let attached = await attachHand(session, doState, {
+      hand: 'box-1',
+      runtimeId: 'rt-live',
+    })
+    const begun = await session.begin({ scope: 'owner' })
+    assert.equal(begun.kind, 'leased')
+
+    await session.handRecord({
+      connection: attached.connection,
+      epoch: begun.epoch,
+      request: {
+        frames: [
+          JSON.stringify({
+            id: 40,
+            operation: {
+              Wait: {
+                context: { call_id: 'call-hand-left', session_id: 's-deadline' },
+                input: JSON.stringify({ cell_id: '1', yield_time_ms: 60_000 }),
+              },
+            },
+            type: 'request',
+          }),
+        ],
+        op: 'remote_send',
+      },
+      scope: 'owner',
+    })
+
+    const leftStart = Date.now()
+    const leftRecover = session.handRecover({
+      call_id: 'call-hand-left',
+      epoch: begun.epoch,
+      scope: 'owner',
+      session_id: 's-deadline',
+    })
+    await sleep(20)
+    await session.webSocketClose(attached.serverWs as unknown as WebSocket, Remote.handLeft, 'bye')
+    const leftResult = await leftRecover
+    assert.equal(leftResult.kind, 'recovered')
+    assert.equal(leftResult.frame, null)
+    assert.ok(Date.now() - leftStart < 1_000, 'handLeft should fast-fail handRecover immediately')
+
+    attached = await attachHand(session, doState, {
+      hand: 'box-1',
+      runtimeId: 'rt-drop',
+    })
+    await session.handRecord({
+      connection: attached.connection,
+      epoch: begun.epoch,
+      request: {
+        frames: [
+          JSON.stringify({
+            id: 41,
+            operation: {
+              Wait: {
+                context: { call_id: 'call-dead-drop', session_id: 's-deadline' },
+                input: JSON.stringify({ cell_id: '2', yield_time_ms: 60_000 }),
+              },
+            },
+            type: 'request',
+          }),
+        ],
+        op: 'remote_send',
+      },
+      scope: 'owner',
+    })
+
+    const dropStart = Date.now()
+    const dropRecover = session.handRecover({
+      call_id: 'call-dead-drop',
+      epoch: begun.epoch,
+      scope: 'owner',
+      session_id: 's-deadline',
+    })
+    await session.webSocketClose(attached.serverWs as unknown as WebSocket, 1006, 'network lost')
+    const dropResult = await dropRecover
+    assert.equal(dropResult.kind, 'recovered')
+    assert.equal(dropResult.frame, null)
+    assert.ok(
+      Date.now() - dropStart < 1_000,
+      'dead hand socket should fast-fail after reconnect grace rather than waiting 60s',
+    )
+
+    attached = await attachHand(session, doState, {
+      hand: 'box-1',
+      runtimeId: 'rt-reconnect',
+    })
+    await session.handRecord({
+      connection: attached.connection,
+      epoch: begun.epoch,
+      request: {
+        frames: [
+          JSON.stringify({
+            id: 42,
+            operation: {
+              Wait: {
+                context: { call_id: 'call-reconnect-ok', session_id: 's-deadline' },
+                input: JSON.stringify({ cell_id: '3', yield_time_ms: 400 }),
+              },
+            },
+            type: 'request',
+          }),
+        ],
+        op: 'remote_send',
+      },
+      scope: 'owner',
+    })
+
+    const reconnectRecover = session.handRecover({
+      call_id: 'call-reconnect-ok',
+      epoch: begun.epoch,
+      scope: 'owner',
+      session_id: 's-deadline',
+    })
+    await session.webSocketClose(attached.serverWs as unknown as WebSocket, 1006, 'blip')
+    await sleep(40)
+    const rebound = await attachHand(session, doState, {
+      hand: 'box-1',
+      runtimeId: 'rt-reconnect',
+    })
+    await sleep(140)
+    await session.webSocketMessage(
+      rebound.serverWs as unknown as WebSocket,
+      JSON.stringify({
+        delivered: true,
+        id: 42,
+        result: { Ok: { nested_calls: [], output: 'reconnected-ok' } },
+        type: 'reply',
+      }),
+    )
+    const reconnectResult = await reconnectRecover
+    assert.equal(reconnectResult.kind, 'recovered')
+    assert.ok(reconnectResult.frame && reconnectResult.frame.includes('reconnected-ok'))
   })
 })

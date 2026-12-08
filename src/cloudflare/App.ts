@@ -247,7 +247,7 @@ const watchTag = 'watch'
 
 const optionalTables = {
   hand_requests: [
-    'CREATE TABLE IF NOT EXISTS hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, reply TEXT, replied INTEGER, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID',
+    'CREATE TABLE IF NOT EXISTS hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, max_deadline INTEGER, reply TEXT, replied INTEGER, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID',
     'CREATE INDEX IF NOT EXISTS hand_request_calls ON hand_requests (session_id, call_id)',
   ],
   hand_sockets: [
@@ -314,6 +314,8 @@ function advertisedNameOf(catalog: string | undefined): string | undefined {
 const defaultYieldMs = 10_000
 
 const maxAwaitExtendMs = 600_000
+
+const maxHandDeadlineExtendMs = 2 * maxAwaitExtendMs
 
 function yieldValueMs(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
@@ -566,6 +568,8 @@ export function compose<E extends Env>(
 ): create.ReturnType<E> {
   const remoteRunner = composeOptions?.remoteRunner === true
   const selfPrefix = (options.selfPathPrefix ?? '').replace(/\/+$/, '')
+  const effectiveMaxHandDeadlineExtendMs =
+    options.maxHandDeadlineExtendMs ?? maxHandDeadlineExtendMs
   const effectiveRecoveryDelayMs = options.recoveryDelayMs ?? recoveryDelayMs
   const effectiveRemoteTimeoutMs = options.remoteTimeoutMs ?? remoteTimeoutMs
   const recoverSliceMs = options.recoverSliceMs ?? 25 * 60_000
@@ -609,8 +613,9 @@ export function compose<E extends Env>(
     private readonly eventHub: EventHub.EventHub
     private readonly handAuthority = new Map<string, SessionDescriptor>()
     private readonly handChecks = new Map<string, { allowed: boolean; at: number }>()
-    private readonly handReplies = new Map<string, Set<(frame: string) => void>>()
-    private readonly handRequested = new Map<string, number>()
+    private readonly handReplies = new Map<string, Set<(frame: string | null) => void>>()
+    private handRequestCeilingReady = false
+    private readonly handRequested = new Map<string, { deadline: number; maxDeadline: number }>()
     private handRequestsPruned = 0
     private readonly handSockets = new Map<WebSocket, HandExecutor>()
     private readonly handUpdates = new Map<
@@ -1460,13 +1465,28 @@ export function compose<E extends Env>(
         return { frame: Replies.complete(row.reply, updates), kind: 'recovered' }
       }
       const connectedNow = this.hands.get(row.scope)?.get(row.hand)
-      if (connectedNow !== undefined && runtimeOf(connectedNow.executor.catalog) !== row.runtime)
+      if (
+        connectedNow !== undefined &&
+        (runtimeOf(connectedNow.executor.catalog) !== row.runtime ||
+          connectedNow.executor.failure !== undefined)
+      )
         return { frame: null, kind: 'recovered' }
+      const hasLiveSocket = (
+        entry: { connection: string; executor: HandExecutor; ready: boolean } | undefined,
+      ): boolean =>
+        entry !== undefined &&
+        runtimeOf(entry.executor.catalog) === row.runtime &&
+        entry.executor.failure === undefined &&
+        this.handSockets.has(entry.executor.socket)
       const key = handRequestKey(row.hand, row.runtime, row.id)
       const minDeadline = Math.max(
         row.deadline,
         Date.now() + Math.min(effectiveRemoteTimeoutMs, 5_000),
       )
+      const reconnectGraceMs = effectiveRemoteTimeoutMs
+      let disconnectedSince: number | undefined = hasLiveSocket(connectedNow)
+        ? undefined
+        : Date.now()
       const tickMs = Math.min(1_000, Math.max(50, Math.floor(effectiveRecoveryDelayMs / 2)))
       return new Promise((resolve) => {
         const waiters = this.handReplies.get(key) ?? new Set()
@@ -1481,7 +1501,7 @@ export function compose<E extends Env>(
             this.handReplies.delete(key)
           resolve(result)
         }
-        const onReply = (frame: string) => {
+        const onReply = (frame: string | null) => {
           const current = Lease.current(this.metadata)
           if (current !== request.epoch) finish({ epoch: current, kind: 'stale' })
           else {
@@ -1504,8 +1524,15 @@ export function compose<E extends Env>(
           const connected = this.hands.get(row.scope)?.get(row.hand)
           const restarted =
             connected !== undefined && runtimeOf(connected.executor.catalog) !== row.runtime
-          const deadline = Math.max(minDeadline, this.handRequested.get(key) ?? 0)
-          if (restarted || Date.now() > deadline) finish({ frame: null, kind: 'recovered' })
+          const failed = connected !== undefined && connected.executor.failure !== undefined
+          const now = Date.now()
+          if (hasLiveSocket(connected)) disconnectedSince = undefined
+          else if (disconnectedSince === undefined) disconnectedSince = now
+          const disconnectedTooLong =
+            disconnectedSince !== undefined && now - disconnectedSince >= reconnectGraceMs
+          const deadline = Math.max(minDeadline, this.handRequested.get(key)?.deadline ?? 0)
+          if (restarted || failed || disconnectedTooLong || now > deadline)
+            finish({ frame: null, kind: 'recovered' })
         }, tickMs)
       })
     }
@@ -1831,8 +1858,10 @@ export function compose<E extends Env>(
     override async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
       const executor = this.handSockets.get(socket)
       if (executor) {
-        if (code === Remote.handLeft) executor.disconnected(reason)
-        else executor.park()
+        if (code === Remote.handLeft) {
+          this.failPendingHandRequests(socket)
+          executor.disconnected(reason)
+        } else executor.park()
         this.handSockets.delete(socket)
       }
       this.forgetWatcher(socket)
@@ -2280,14 +2309,19 @@ export function compose<E extends Env>(
       const key = handRequestKey(identity.hand, identity.runtime, parsed.id)
       if (parsed.type === 'update') {
         const extension = updateExtension(parsed.update)
-        if (extension.extendMs !== undefined && this.handRequested.has(key)) {
-          const candidate = Date.now() + effectiveRemoteTimeoutMs + extension.extendMs
-          const current = this.handRequested.get(key) ?? 0
-          if (candidate > current) {
-            this.handRequested.set(key, candidate)
+        const tracked = this.handRequested.get(key)
+        if (extension.extendMs !== undefined && tracked !== undefined) {
+          this.ensureHandRequestCeilingColumn()
+          const candidate = Math.min(
+            Date.now() + effectiveRemoteTimeoutMs + extension.extendMs,
+            tracked.maxDeadline,
+          )
+          if (candidate > tracked.deadline) {
+            tracked.deadline = candidate
             this.ctx.storage.sql.exec(
-              'UPDATE hand_requests SET deadline = MAX(deadline, ?) WHERE hand = ? AND runtime = ? AND id = ?',
+              'UPDATE hand_requests SET deadline = MAX(deadline, ?), max_deadline = COALESCE(max_deadline, ?) WHERE hand = ? AND runtime = ? AND id = ?',
               candidate,
+              tracked.maxDeadline,
               identity.hand,
               identity.runtime,
               parsed.id,
@@ -2363,7 +2397,13 @@ export function compose<E extends Env>(
       const refused = new Set(request.refused ?? [])
       const now = Date.now()
       const timeout = effectiveRemoteTimeoutMs
-      const rows: { call_id: string; deadline: number; id: number; session_id: string }[] = []
+      const rows: {
+        call_id: string
+        deadline: number
+        id: number
+        max_deadline: number
+        session_id: string
+      }[] = []
       for (const [index, frame] of (request.frames ?? []).entries()) {
         if (refused.has(index) || !frame.includes('"type":"request"')) continue
         let parsed: { id?: unknown; operation?: Record<string, unknown>; type?: unknown }
@@ -2389,10 +2429,12 @@ export function compose<E extends Env>(
           typeof context.call_id !== 'string'
         )
           continue
+        const deadline = now + timeout + requestedYield({ kind, operation })
         rows.push({
           call_id: context.call_id,
-          deadline: now + timeout + requestedYield({ kind, operation }),
+          deadline,
           id: parsed.id,
+          max_deadline: deadline + effectiveMaxHandDeadlineExtendMs,
           session_id: context.session_id,
         })
       }
@@ -2400,10 +2442,11 @@ export function compose<E extends Env>(
       if (!rows.length && !prune) return
       this.ctx.storage.transactionSync(() => {
         this.ensureTable('hand_requests')
+        this.ensureHandRequestCeilingColumn()
         this.ensureTable('hand_updates')
         for (const row of rows)
           this.ctx.storage.sql.exec(
-            'INSERT OR REPLACE INTO hand_requests (hand, runtime, id, scope, session_id, call_id, deadline) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            'INSERT OR REPLACE INTO hand_requests (hand, runtime, id, scope, session_id, call_id, deadline, max_deadline) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             identity.hand,
             identity.runtime!,
             row.id,
@@ -2411,6 +2454,7 @@ export function compose<E extends Env>(
             row.session_id,
             row.call_id,
             row.deadline,
+            row.max_deadline,
           )
         if (!prune) return
         this.ctx.storage.sql.exec(
@@ -2424,7 +2468,7 @@ export function compose<E extends Env>(
       })
       for (const row of rows) {
         const key = handRequestKey(identity.hand, identity.runtime, row.id)
-        this.handRequested.set(key, row.deadline)
+        this.handRequested.set(key, { deadline: row.deadline, maxDeadline: row.max_deadline })
         this.handUpdates.set(key, { bytes: 0, frames: [], overflowed: false })
       }
       if (prune) this.handRequestsPruned = now
@@ -2500,15 +2544,73 @@ export function compose<E extends Env>(
       }
     }
 
+    private ensureHandRequestCeilingColumn(): void {
+      if (!this.tables.has('hand_requests') || this.handRequestCeilingReady) return
+      const columns = this.ctx.storage.sql
+        .exec<{ name: string }>('PRAGMA table_info(hand_requests)')
+        .toArray()
+      if (!columns.some((column) => column.name === 'max_deadline')) {
+        this.ctx.storage.sql.exec('ALTER TABLE hand_requests ADD COLUMN max_deadline INTEGER')
+      }
+      this.handRequestCeilingReady = true
+    }
+
+    private failPendingHandRequests(socket: WebSocket): void {
+      if (!this.tables.has('hand_requests')) return
+      const attachment = socket.deserializeAttachment() as { connection?: string } | null
+      const identity = attachment?.connection
+        ? this.connections.get(attachment.connection)
+        : undefined
+      if (!identity?.runtime) return
+      const rows = this.ctx.storage.sql
+        .exec<{ id: number }>(
+          'SELECT id FROM hand_requests WHERE hand = ? AND runtime = ? AND reply IS NULL',
+          identity.hand,
+          identity.runtime,
+        )
+        .toArray()
+      if (rows.length === 0) return
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          'DELETE FROM hand_requests WHERE hand = ? AND runtime = ? AND reply IS NULL',
+          identity.hand,
+          identity.runtime!,
+        )
+        if (this.tables.has('hand_updates')) {
+          this.ctx.storage.sql.exec(
+            'DELETE FROM hand_updates WHERE NOT EXISTS (SELECT 1 FROM hand_requests WHERE hand_requests.hand = hand_updates.hand AND hand_requests.runtime = hand_updates.runtime AND hand_requests.id = hand_updates.id)',
+          )
+        }
+      })
+      for (const row of rows) {
+        const key = handRequestKey(identity.hand, identity.runtime, row.id)
+        this.handRequested.delete(key)
+        this.handUpdates.delete(key)
+        const waiters = this.handReplies.get(key)
+        if (waiters) {
+          this.handReplies.delete(key)
+          for (const wake of waiters) wake(null)
+        }
+      }
+    }
+
     private restoreHandRequests(): void {
       if (!this.tables.has('hand_requests')) return
+      this.ensureHandRequestCeilingColumn()
       for (const row of this.ctx.storage.sql
-        .exec<{ deadline: number; hand: string; id: number; runtime: string }>(
-          'SELECT hand, runtime, id, deadline FROM hand_requests WHERE reply IS NULL',
+        .exec<{
+          deadline: number
+          hand: string
+          id: number
+          max_deadline: number | null
+          runtime: string
+        }>(
+          'SELECT hand, runtime, id, deadline, max_deadline FROM hand_requests WHERE reply IS NULL',
         )
         .toArray()) {
         const key = handRequestKey(row.hand, row.runtime, row.id)
-        this.handRequested.set(key, row.deadline)
+        const maxDeadline = row.max_deadline ?? row.deadline + effectiveMaxHandDeadlineExtendMs
+        this.handRequested.set(key, { deadline: row.deadline, maxDeadline })
         this.handUpdates.set(key, { bytes: 0, frames: [], overflowed: false })
       }
     }
@@ -3335,6 +3437,7 @@ export declare namespace create {
     limits?(session: Session, env: E): Limits | undefined | Promise<Limits | undefined>
     maxConcurrentActiveRuntimes?: number
     maxConcurrentSubagents?: number
+    maxHandDeadlineExtendMs?: number
     mcp?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
       servers:

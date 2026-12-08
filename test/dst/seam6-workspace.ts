@@ -487,6 +487,17 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       extendedRow && extendedRow.deadline >= recordedBefore + 420_000,
       'recordHandReply did not extend hand_requests.deadline on await_ms update',
     )
+    const ceilingRow = doState.storage.sql
+      .exec<{ max_deadline: number }>(
+        'SELECT max_deadline FROM hand_requests WHERE id = ? AND session_id = ?',
+        44,
+        's-hand',
+      )
+      .toArray()[0]
+    assert.ok(
+      ceilingRow && extendedRow.deadline <= ceilingRow.max_deadline,
+      'hand_requests.deadline exceeded max_deadline ceiling',
+    )
     await session.webSocketMessage(
       s3 as unknown as WebSocket,
       JSON.stringify({ delivered: true, id: 44, output: 'wait-done', type: 'reply' }),

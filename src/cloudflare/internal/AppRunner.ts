@@ -29,6 +29,8 @@ import * as RemoteSql from './RemoteSql.ts'
 import * as SessionOptions from './SessionOptions.ts'
 import {
   codexSwitches,
+  eventPageDefaultBytes,
+  eventPageMaxBytes,
   eventPageSize,
   eventStreamKeepaliveMs,
   finishLevers,
@@ -338,11 +340,12 @@ async function countPriorModelCalls(
   scope: string,
   after: number,
   pageSize: number,
+  maxBytes: number = eventPageDefaultBytes,
 ): Promise<Map<string, number>> {
   const counts = new Map<string, number>()
   let cursor = 0
   for (;;) {
-    const page = await runtime.page(scope, cursor, pageSize)
+    const page = await runtime.page(scope, cursor, pageSize, { max_bytes: maxBytes })
     for (const entry of page.events) {
       if (entry.seq > after) return counts
       const outer = parseEventObject(entry.event)
@@ -3814,7 +3817,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 Boolean(env.SELF) &&
                 app.backgroundSliceMs === undefined &&
                 deferredQueued.length === 0 &&
-                (descriptor.thinking === 'max' || descriptor.thinking === 'xhigh')
+                (descriptor.thinking === 'high' ||
+                  descriptor.thinking === 'max' ||
+                  descriptor.thinking === 'xhigh')
               if (delegateLongTurnToRecover) {
                 // High/max reasoning single-step model calls routinely exceed Cloudflare's 30s
                 // post-response ctx.waitUntil cap. Hand off immediately to DO alarm -> streaming
@@ -4628,14 +4633,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     )
     const maxPage = eventPageSize
     const limit = Number(url.searchParams.get('limit') ?? String(maxPage))
+    const rawMaxBytes = url.searchParams.get('max_bytes')
+    const requestedMaxBytes =
+      rawMaxBytes === null ? eventPageDefaultBytes : Number(rawMaxBytes)
     if (
       !Number.isSafeInteger(after) ||
       after < 0 ||
       !Number.isSafeInteger(limit) ||
       limit < 1 ||
-      limit > maxPage
+      limit > maxPage ||
+      !Number.isSafeInteger(requestedMaxBytes) ||
+      requestedMaxBytes < 1
     )
       return json({ error: 'invalid event cursor' }, 400)
+    const maxBytes = Math.min(requestedMaxBytes, eventPageMaxBytes)
 
     const live = url.searchParams.get('live') === '1'
     const wantsStream = request.headers.get('accept')?.includes('text/event-stream') ?? false
@@ -4667,9 +4678,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         codexCalls = held.metadata.codex_calls
         hasSubagentEvents = held.ref.hasSubagentEvents ?? false
         page = await withWarmRead(key, held.runtime, async () => {
-          const next = await held.runtime.page(scope, after, limit)
+          const next = await held.runtime.page(scope, after, limit, { max_bytes: maxBytes })
           if (after > 0 && codexCalls && hasZeroUsageModelCall(next.events)) {
-            priorModelCalls = await countPriorModelCalls(held.runtime, scope, after, maxPage)
+            priorModelCalls = await countPriorModelCalls(
+              held.runtime,
+              scope,
+              after,
+              maxPage,
+              eventPageDefaultBytes,
+            )
           }
           return next
         })
@@ -4683,9 +4700,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         } else {
           const runtime = await openReadOnlyRuntime(meta, env, params)
           try {
-            page = await runtime.page(scope, after, limit)
+            page = await runtime.page(scope, after, limit, { max_bytes: maxBytes })
             if (after > 0 && codexCalls && hasZeroUsageModelCall(page.events)) {
-              priorModelCalls = await countPriorModelCalls(runtime, scope, after, maxPage)
+              priorModelCalls = await countPriorModelCalls(
+                runtime,
+                scope,
+                after,
+                maxPage,
+                eventPageDefaultBytes,
+              )
             }
           } finally {
             await runtime.dispose().catch(() => undefined)

@@ -11,10 +11,9 @@ export function installDstHooks(): void {
   installed = true
 
   if (typeof (crypto.subtle as { timingSafeEqual?: unknown }).timingSafeEqual !== 'function') {
-    ;(crypto.subtle as { timingSafeEqual?: (a: ArrayBufferView, b: ArrayBufferView) => boolean }).timingSafeEqual = (
-      a: ArrayBufferView,
-      b: ArrayBufferView,
-    ) => NodeCrypto.timingSafeEqual(a, b)
+    ;(
+      crypto.subtle as { timingSafeEqual?: (a: ArrayBufferView, b: ArrayBufferView) => boolean }
+    ).timingSafeEqual = (a: ArrayBufferView, b: ArrayBufferView) => NodeCrypto.timingSafeEqual(a, b)
   }
 
   if (
@@ -446,9 +445,10 @@ export async function instantiate(_wasm, sql, options = {}) {
         inst.activeReads--
       }
     },
-    async page(scope, after, limit) {
+    async page(scope, after, limit, pageOptions) {
       checkLive()
       inst.activeReads++
+      runtimeRegistry.faults.onPage?.({ after, id, limit, options: pageOptions, scope })
       try {
         await yieldTicks(runtimeRegistry.faults.driveYieldMs > 0 ? 3 : 1)
         checkLive()
@@ -456,15 +456,34 @@ export async function instantiate(_wasm, sql, options = {}) {
           const [rows] = await sql.transaction(
             'store',
             'dst.page',
-            [['SELECT seq, event FROM dst_events WHERE scope = ? AND seq > ? ORDER BY seq LIMIT ?', scope, after, limit + 1]],
+            [['SELECT seq, request_id, event FROM dst_events WHERE scope = ? AND seq > ? ORDER BY seq LIMIT ?', scope, after, limit + 1]],
             'read',
           )
           const list = rows ?? []
-          const hasMore = list.length > limit
-          const slice = list.slice(0, limit).map((row) => ({
+          const maxBytes =
+            typeof pageOptions === 'object' &&
+            pageOptions !== null &&
+            typeof pageOptions.max_bytes === 'number'
+              ? pageOptions.max_bytes
+              : undefined
+          let hasMore = list.length > limit
+          const candidates = list.slice(0, limit).map((row) => ({
+            event: String(row[2]),
+            request_id: row[1] == null ? null : String(row[1]),
             seq: Number(row[0]),
-            event: String(row[1]),
           }))
+          const slice = []
+          let totalBytes = 0
+          for (let index = 0; index < candidates.length; index++) {
+            const entry = candidates[index]
+            const size = entry.event.length
+            if (maxBytes !== undefined && slice.length > 0 && totalBytes + size > maxBytes) {
+              hasMore = true
+              break
+            }
+            slice.push(entry)
+            totalBytes += size
+          }
           const nextCursor = slice.length > 0 ? slice[slice.length - 1].seq : after
           return { events: slice, has_more: hasMore, next_cursor: nextCursor }
         } catch (error) {
