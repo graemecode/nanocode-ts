@@ -1,94 +1,142 @@
 import type * as Contracts from './Contracts.ts'
 
 export type EscalatedHost = {
-  workspace: Contracts.WorkspaceHost
   release?: () => Promise<void> | void
+  workspace: Contracts.WorkspaceHost
 }
 
 export type LazyOptions = {
-  /** Zero-cold-start workspace used until escalation triggers (e.g. `Bash.workspace()`). */
-  initial: Contracts.WorkspaceHost
-  /** Releases the initial workspace on `close()`, if needed. */
-  releaseInitial?: () => Promise<void> | void
-  /** Lazily provisions or attaches the heavier workspace (e.g. a Cloudflare Container). */
   acquire: (signal?: AbortSignal) => Promise<EscalatedHost>
-  /** Decides whether a `run()` call should trigger escalation. Defaults to `() => true`. */
-  shouldEscalate?: (request: Contracts.ShellRun) => boolean
-  /**
-   * When `true` and `acquire` rejects (without abort/close), stay on `initial`
-   * for the remainder of the handle's lifetime instead of failing closed.
-   */
   fallbackOnError?: boolean
-  /** Optional turn-level abort signal checked before and during escalation. */
+  initial: Contracts.WorkspaceHost
+  releaseInitial?: () => Promise<void> | void
+  shouldEscalate?: (request: Contracts.ShellRun) => boolean
   signal?: AbortSignal
 }
 
 export type LazyWorkspace = {
-  readonly host: Contracts.WorkspaceHost
+  close(): Promise<void>
+  escalate(signal?: AbortSignal): Promise<Contracts.WorkspaceHost | null>
   readonly escalated: boolean
   readonly fellBack: boolean
-  escalate(signal?: AbortSignal): Promise<Contracts.WorkspaceHost | null>
-  close(): Promise<void>
+  readonly host: Contracts.WorkspaceHost
 }
 
-function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
-  if (a && b) return AbortSignal.any([a, b])
-  return b ?? a
+type LiveState =
+  | { kind: 'acquiring'; pending: Promise<Contracts.WorkspaceHost | null> }
+  | { kind: 'fallback' }
+  | { kind: 'initial' }
+  | { acquired: EscalatedHost; kind: 'ready' }
+
+type State = LiveState | { done: Promise<void>; kind: 'closed'; previous: LiveState }
+
+function wait<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted()
+
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    pending.then(
+      (value) => {
+        signal.removeEventListener('abort', abort)
+        if (signal.aborted) reject(signal.reason)
+        else resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', abort)
+        reject(error)
+      },
+    )
+  })
 }
 
-/**
- * Wraps a zero-cold-start `WorkspaceHost` (such as `nanocode-ts/bash`) so turns
- * start machine-less with a stable tool prefix and lazily escalate to a container
- * or remote sandbox on the first shell command that needs one.
- */
 export function lazy(options: LazyOptions): LazyWorkspace {
+  const controller = new AbortController()
+  const lifetime = options.signal
+    ? AbortSignal.any([controller.signal, options.signal])
+    : controller.signal
+  const operations = new Set<Promise<unknown>>()
   const shouldEscalate = options.shouldEscalate ?? (() => true)
-  let escalatedHost: EscalatedHost | null = null
-  let escalatedReleased = false
-  let inFlight: Promise<Contracts.WorkspaceHost | null> | null = null
-  let fellBack = false
-  let closed = false
+  let state: State = { kind: 'initial' }
 
-  const active = (): Contracts.WorkspaceHost => escalatedHost?.workspace ?? options.initial
+  const check = () => {
+    if (state.kind === 'closed') throw new Error('Lazy workspace has already been closed.')
+    lifetime.throwIfAborted()
+  }
 
-  const runEscalation = async (
-    callSignal?: AbortSignal,
-  ): Promise<Contracts.WorkspaceHost | null> => {
-    if (closed) throw new Error('Lazy workspace has already been closed.')
-    const signal = combineSignals(options.signal, callSignal)
-    if (signal?.aborted) throw new Error('Workspace escalation was aborted.')
-    if (escalatedHost) return escalatedHost.workspace
-    if (fellBack) return null
-    if (inFlight) return inFlight
+  const combined = (signal?: AbortSignal) =>
+    signal ? AbortSignal.any([lifetime, signal]) : lifetime
 
-    const pending = (async (): Promise<Contracts.WorkspaceHost | null> => {
-      let acquired: EscalatedHost
+  const acquire = (): Promise<Contracts.WorkspaceHost | null> => {
+    check()
+    if (state.kind === 'ready') return Promise.resolve(state.acquired.workspace)
+    if (state.kind === 'fallback') return Promise.resolve(null)
+    if (state.kind === 'acquiring') return state.pending
+
+    const draining = Promise.allSettled(operations)
+    const pending = Promise.resolve().then(async () => {
       try {
-        acquired = await options.acquire(signal)
-      } catch (error) {
-        if (closed) throw new Error('Lazy workspace has already been closed.')
-        if (signal?.aborted) throw new Error('Workspace escalation was aborted.')
-        if (options.fallbackOnError === true) {
-          fellBack = true
+        await draining
+        lifetime.throwIfAborted()
+
+        let acquired: EscalatedHost
+        try {
+          acquired = await options.acquire(lifetime)
+        } catch (error) {
+          lifetime.throwIfAborted()
+          if (!options.fallbackOnError) throw error
+          state = { kind: 'fallback' }
           return null
         }
+
+        try {
+          lifetime.throwIfAborted()
+          for (const capability of ['readBytes', 'writeBytes', 'wasm'] as const) {
+            if (options.initial[capability] && !acquired.workspace[capability]) {
+              throw new Error(`Acquired workspace does not support ${capability}.`)
+            }
+          }
+        } catch (error) {
+          try {
+            await acquired.release?.()
+          } catch (releaseError) {
+            throw new AggregateError([error, releaseError], 'Workspace acquisition cleanup failed.')
+          }
+          throw error
+        }
+
+        state = { acquired, kind: 'ready' }
+        return acquired.workspace
+      } catch (error) {
+        if (state.kind === 'acquiring') state = { kind: 'initial' }
         throw error
       }
-      if (closed || signal?.aborted) {
-        await Promise.resolve(acquired.release?.()).catch(() => undefined)
-        throw new Error(
-          closed ? 'Lazy workspace has already been closed.' : 'Workspace escalation was aborted.',
-        )
-      }
-      escalatedHost = acquired
-      return acquired.workspace
-    })()
+    })
+    state = { kind: 'acquiring', pending }
+    return pending
+  }
 
-    inFlight = pending
+  const use = async <T>(
+    operation: (workspace: Contracts.WorkspaceHost) => Promise<T>,
+    signal = lifetime,
+  ): Promise<T> => {
+    check()
+    signal.throwIfAborted()
+    if (state.kind === 'acquiring') await wait(state.pending, signal)
+    check()
+    signal.throwIfAborted()
+
+    const workspace = state.kind === 'ready' ? state.acquired.workspace : options.initial
+    const pending = Promise.resolve().then(() => {
+      check()
+      signal.throwIfAborted()
+      return operation(workspace)
+    })
+    operations.add(pending)
     try {
       return await pending
     } finally {
-      if (inFlight === pending) inFlight = null
+      operations.delete(pending)
     }
   }
 
@@ -96,61 +144,93 @@ export function lazy(options: LazyOptions): LazyWorkspace {
     ...(options.initial.instructions !== undefined
       ? { instructions: options.initial.instructions }
       : {}),
-    read: (path) => active().read(path),
-    write: (path, contents) => active().write(path, contents),
-    remove: (path) => active().remove(path),
+    read: (path) => use((workspace) => workspace.read(path)),
+    remove: (path) => use((workspace) => workspace.remove(path)),
     async run(request, signal) {
-      if (closed) throw new Error('Lazy workspace has already been closed.')
-      if (signal.aborted) throw new Error('Workspace command was aborted.')
-      if (!escalatedHost && !fellBack && shouldEscalate(request)) {
-        await runEscalation(signal)
+      const commandSignal = combined(signal)
+      check()
+      commandSignal.throwIfAborted()
+      if (state.kind === 'initial' && shouldEscalate(request)) {
+        await wait(acquire(), commandSignal)
       }
-      return active().run(request, signal)
+      return use((workspace) => workspace.run(request, commandSignal), commandSignal)
     },
+    write: (path, contents) => use((workspace) => workspace.write(path, contents)),
   }
 
   if (options.initial.readBytes) {
-    host.readBytes = (path) => {
-      const current = active()
-      if (!current.readBytes) throw new Error('Active workspace does not support readBytes.')
-      return current.readBytes(path)
-    }
-  }
-
-  if (options.initial.writeBytes) {
-    host.writeBytes = (path, data, append) => {
-      const current = active()
-      if (!current.writeBytes) throw new Error('Active workspace does not support writeBytes.')
-      return current.writeBytes(path, data, append)
-    }
+    host.readBytes = (path) =>
+      use((workspace) => {
+        if (!workspace.readBytes) throw new Error('Active workspace does not support readBytes.')
+        return workspace.readBytes(path)
+      })
   }
 
   if (options.initial.wasm) {
     host.wasm = (request, signal) => {
-      const current = active()
-      if (!current.wasm) throw new Error('Active workspace does not support wasm.')
-      return current.wasm(request, signal)
+      const commandSignal = combined(signal)
+      return use((workspace) => {
+        if (!workspace.wasm) throw new Error('Active workspace does not support wasm.')
+        return workspace.wasm(request, commandSignal)
+      }, commandSignal)
     }
   }
 
+  if (options.initial.writeBytes) {
+    host.writeBytes = (path, data, append) =>
+      use((workspace) => {
+        if (!workspace.writeBytes) throw new Error('Active workspace does not support writeBytes.')
+        return workspace.writeBytes(path, data, append)
+      })
+  }
+
   return {
-    host,
+    close() {
+      if (state.kind === 'closed') return state.done
+
+      const previous = state
+      const draining = Promise.allSettled(operations)
+      const done = Promise.resolve().then(async () => {
+        const errors: unknown[] = []
+        if (previous.kind === 'acquiring') {
+          try {
+            await previous.pending
+          } catch (error) {
+            if (error !== lifetime.reason) errors.push(error)
+          }
+        }
+        await draining
+
+        if (previous.kind === 'ready') {
+          try {
+            await previous.acquired.release?.()
+          } catch (error) {
+            errors.push(error)
+          }
+        }
+        try {
+          await options.releaseInitial?.()
+        } catch (error) {
+          errors.push(error)
+        }
+        if (errors.length) throw new AggregateError(errors, 'Workspace cleanup failed.')
+      })
+      state = { done, kind: 'closed', previous }
+      controller.abort(new Error('Lazy workspace has already been closed.'))
+      return done
+    },
+    async escalate(signal) {
+      const callerSignal = combined(signal)
+      check()
+      callerSignal.throwIfAborted()
+      return wait(acquire(), callerSignal)
+    },
     get escalated() {
-      return escalatedHost !== null
+      return (state.kind === 'closed' ? state.previous : state).kind === 'ready'
     },
     get fellBack() {
-      return fellBack
+      return (state.kind === 'closed' ? state.previous : state).kind === 'fallback'
     },
-    escalate: (signal) => runEscalation(signal),
-    async close() {
-      if (closed) return
-      closed = true
-      if (inFlight) await inFlight.catch(() => undefined)
-      if (escalatedHost && !escalatedReleased) {
-        escalatedReleased = true
-        await Promise.resolve(escalatedHost.release?.()).catch(() => undefined)
-      }
-      await Promise.resolve(options.releaseInitial?.()).catch(() => undefined)
-    },
+    host,
   }
 }
